@@ -12,6 +12,13 @@
 #include <algorithm>
 #include <utility>
 #include <string>
+#include <mutex>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 
 #ifdef ENABLE_CUDA
 #include "gpu_worker.h"
@@ -72,6 +79,109 @@ inline std::string formatTemp( double c ) {
     return oss.str();
 }
 
+inline bool supportsAnsiRedraw() {
+    if ( !isatty( STDOUT_FILENO ) ) return false;
+    const char* term = std::getenv( "TERM" );
+    if ( !term || std::strlen( term ) == 0 || std::strcmp( term, "dumb" ) == 0 ) return false;
+    return true;
+}
+
+struct TerminalSize {
+    int rows = 0;
+    int cols = 0;
+};
+
+inline TerminalSize getTerminalSize() {
+    TerminalSize sz;
+    struct winsize ws{};
+    if ( ioctl( STDOUT_FILENO, TIOCGWINSZ, &ws ) == 0 ) {
+        sz.rows = static_cast<int>( ws.ws_row );
+        sz.cols = static_cast<int>( ws.ws_col );
+    };
+    if ( sz.cols <= 0 ) {
+        if ( const char* colsEnv = std::getenv( "COLUMNS" ) ) {
+            sz.cols = std::atoi( colsEnv );
+        };
+    };
+    if ( sz.rows <= 0 ) {
+        if ( const char* linesEnv = std::getenv( "LINES" ) ) {
+            sz.rows = std::atoi( linesEnv );
+        };
+    };
+    return sz;
+}
+
+inline void appendWrappedLines( const std::string& line, int maxCols, std::vector<std::string>& outLines ) {
+    if ( maxCols <= 0 ) {
+        outLines.push_back( line );
+        return;
+    };
+
+    std::vector<std::string> cps;
+    cps.reserve( line.size() );
+    for ( std::size_t i = 0; i < line.size(); ) {
+        unsigned char c = static_cast<unsigned char>( line[i] );
+        std::size_t len = 1;
+        if ( ( c & 0x80 ) == 0 ) len = 1;
+        else if ( ( c & 0xE0 ) == 0xC0 ) len = 2;
+        else if ( ( c & 0xF0 ) == 0xE0 ) len = 3;
+        else if ( ( c & 0xF8 ) == 0xF0 ) len = 4;
+        if ( i + len > line.size() ) len = line.size() - i;
+        cps.push_back( line.substr( i, len ) );
+        i += len;
+    };
+
+    if ( static_cast<int>( cps.size() ) <= maxCols ) {
+        outLines.push_back( line );
+        return;
+    };
+
+    std::size_t pos = 0;
+    int indentCols = 0;
+    while ( pos < cps.size() ) {
+        int avail = maxCols - indentCols;
+        if ( avail < 1 ) {
+            indentCols = 0;
+            avail = maxCols;
+        };
+
+        std::size_t rem = cps.size() - pos;
+        std::size_t endPos = pos + rem;
+        std::size_t nextPos = cps.size();
+
+        if ( static_cast<int>( rem ) > avail ) {
+            std::size_t limit = pos + static_cast<std::size_t>( avail );
+            std::size_t split = limit;
+            std::size_t minSplit = pos + static_cast<std::size_t>( avail / 2 );
+            while ( split > minSplit && cps[split] != " " ) {
+                --split;
+            };
+            if ( split > minSplit && cps[split] == " " ) {
+                if ( split >= pos + 2 && cps[split - 1] == "|" && cps[split - 2] == " " ) {
+                    split -= 2;
+                };
+                endPos = split;
+                nextPos = split;
+                while ( nextPos < cps.size() && cps[nextPos] == " " ) {
+                    ++nextPos;
+                };
+            } else {
+                endPos = limit;
+                nextPos = limit;
+            };
+        };
+
+        std::string chunk( static_cast<std::size_t>( indentCols ), ' ' );
+        for ( std::size_t k = pos; k < endPos; ++k ) {
+            chunk += cps[k];
+        };
+        outLines.push_back( std::move( chunk ) );
+
+        pos = nextPos;
+        indentCols = ( maxCols > 8 ) ? 4 : 0;
+    };
+}
+
 struct EnergyMetrics {
     double cpuPower = 0.0;
     bool cpuPowerEstimated = false;
@@ -102,6 +212,8 @@ struct EnergyMetrics {
     double totalJoules = 0.0;
     double totalBtu = 0.0;
     double totalKwh = 0.0;
+    double totalCost = 0.0;
+    double costPerKwh = 0.0;
 };
 
 class EnergyMonitor {
@@ -116,6 +228,7 @@ private:
     double accumulatedJoules = 0.0;
     std::chrono::steady_clock::time_point prevSampleTime;
     bool hasPrevSampleTime = false;
+    double costPerKwh = 0.0;
     
     std::string readFileFirstLine( const std::string& path ) {
         std::ifstream file( path );
@@ -153,6 +266,10 @@ private:
 public:
     EnergyMonitor() {
         discoverHwmonSensors();
+    }
+    
+    void setCostPerKwh( double cost ) {
+        costPerKwh = cost;
     }
     
     double sampleCpuTemperature() {
@@ -225,10 +342,22 @@ public:
             } catch ( ... ) {}
         }
     }
+
+    double sampleAmdGpuUtilizationPercent( size_t index ) {
+        if ( index >= amdHwmonPaths.size() ) return -1.0;
+        std::string bStr = readFileFirstLine( amdHwmonPaths[index] + "/device/gpu_busy_percent" );
+        if ( bStr.empty() ) return -1.0;
+        try {
+            return std::clamp( std::stod( bStr ), 0.0, 100.0 );
+        } catch ( ... ) {
+            return -1.0;
+        }
+    }
     
     EnergyMetrics calculateMetrics( double currentCpu, double targetCpu, int cpuCount,
                                    bool gpuAvailable, double gpuLoad, double targetGpu,
-                                   const std::vector<std::pair<std::string, double>>& amdWorkersInfo ) {
+                                   const std::vector<std::pair<std::string, double>>& amdWorkersInfo,
+                                   double targetAmdDuty = 0.90 ) {
         EnergyMetrics m;
         auto now = std::chrono::steady_clock::now();
         double deltaSec = 5.0;
@@ -295,7 +424,8 @@ public:
                 m.amdHeatPerWatt = totalAmdDuty / totalAmdPower;
             }
             double avgDuty = totalAmdDuty / amdWorkersInfo.size();
-            m.amdEfficiencyScore = std::min( 100.0, std::max( 0.0, avgDuty * 100.0 ) );
+            double refAmdTarget = ( targetAmdDuty > 0.0 ) ? targetAmdDuty : 0.90;
+            m.amdEfficiencyScore = std::min( 100.0, std::max( 0.0, ( avgDuty / refAmdTarget ) * 100.0 ) );
         }
         
         m.totalHeatBtuPerHour = m.totalPowerWatts * 3.412142;
@@ -326,6 +456,8 @@ public:
         m.totalJoules = accumulatedJoules;
         m.totalBtu = accumulatedJoules * 0.000947817;
         m.totalKwh = accumulatedJoules / 3600000.0;
+        m.costPerKwh = costPerKwh;
+        m.totalCost = m.totalKwh * costPerKwh;
         
         return m;
     }
@@ -340,18 +472,22 @@ private:
     std::vector<std::unique_ptr<std::atomic<bool>>> cpuThreadStates;
     std::thread monitorThread;
     std::vector<std::thread> gpuThreads;
-    std::atomic<double> gpuDutyCycle{ 1.0 };
+    std::atomic<double> gpuDutyCycle{ 0.90 };
 
 #ifdef ENABLE_VULKAN
     struct AmdGpuWorker {
-        explicit AmdGpuWorker( AmdVulkanDevice selectedDevice ) : device( std::move( selectedDevice ) ) {};
+        explicit AmdGpuWorker( AmdVulkanDevice selectedDevice, double targetPct, double initialDuty )
+            : device( std::move( selectedDevice ) ), goalPercent( targetPct ), dutyCycle( initialDuty ) {};
         AmdVulkanDevice device;
         std::atomic<bool> active{ false };
-        std::atomic<double> dutyCycle{ 1.0 };
+        std::atomic<double> goalPercent{ 90.0 };
+        std::atomic<double> dutyCycle{ 0.90 };
+        std::atomic<double> loadPercent{ -1.0 };
     };
     std::vector<std::thread> amdGpuThreads;
     std::vector<AmdVulkanDevice> amdGpuDevices;
     std::vector<std::unique_ptr<AmdGpuWorker>> amdGpuWorkers;
+    double amdGoalOverridePercent = -1.0;
     bool amdGpuEnabled = false;
 #endif
     
@@ -362,10 +498,15 @@ private:
     CpuMonitor cpuMonitor;
     EnergyMonitor energyMonitor;
     double maxTempCap = 90.0;
+    double costPerKwh = 0.0;
+    bool inPlaceRedraw = false;
+    int prevCursorUp = -1;
+    std::mutex outputMutex;
     
-    // CPU intensive work
+    // CPU intensive work (lower nice priority so GPU feeder threads and desktop UI never stall)
     void cpuWork( int threadId, std::atomic<bool>* active ) {
         ( void )threadId;
+        setpriority( PRIO_PROCESS, static_cast<id_t>( syscall( SYS_gettid ) ), 10 );
         double result = 0.0;
         while ( running ) {
             if ( *active ) {
@@ -388,7 +529,24 @@ private:
         cpuMonitor.getCpuLoad();  // Prime the monitor
         
         while ( running ) {
-            std::this_thread::sleep_for( std::chrono::seconds( 5 ) );
+#ifdef ENABLE_VULKAN
+            std::vector<double> amdBusySums( amdGpuWorkers.size(), 0.0 );
+            std::vector<int> amdBusyCounts( amdGpuWorkers.size(), 0 );
+#endif
+            for ( int step = 0; step < 50 && running; ++step ) {
+                std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+#ifdef ENABLE_VULKAN
+                for ( size_t i = 0; i < amdGpuWorkers.size(); ++i ) {
+                    if ( !amdGpuWorkers[i]->active.load() ) continue;
+                    double pct = energyMonitor.sampleAmdGpuUtilizationPercent( i );
+                    if ( pct >= 0.0 ) {
+                        amdBusySums[i] += pct;
+                        amdBusyCounts[i]++;
+                    };
+                };
+#endif
+            };
+            if ( !running ) break;
             
             double currentCpuLoad = cpuMonitor.getCpuLoad();
             double targetCpuLoad = cpuGoal.load();
@@ -431,24 +589,47 @@ private:
 #ifdef ENABLE_CUDA
                 gpuLoad = getGpuLoad();
                 double targetGpuLoad = gpuGoal.load();
+                double gpuHysteresis = std::max( 0.5, gpuCoreCount * 0.02 );
                 double duty = gpuDutyCycle.load();
                 
-                if ( gpuLoad < ( targetGpuLoad - 0.5 ) ) {
-                    duty += 0.05;
-                } else if ( gpuLoad > ( targetGpuLoad + 0.5 ) ) {
-                    duty -= 0.05;
+                if ( gpuLoad < ( targetGpuLoad - gpuHysteresis ) ) {
+                    duty += 0.03;
+                } else if ( gpuLoad > ( targetGpuLoad + gpuHysteresis ) ) {
+                    duty -= 0.03;
                 };
                 
-                if ( duty > 1.0 ) duty = 1.0;
-                if ( duty < 0.0 ) duty = 0.0;
+                duty = std::clamp( duty, 0.0, 1.0 );
                 gpuDutyCycle.store( duty );
 #endif
             };
             
             std::vector<std::pair<std::string, double>> amdInfo;
+            double amdTargetFraction = 0.90;
 #ifdef ENABLE_VULKAN
-            for ( const auto& worker : amdGpuWorkers ) {
-                amdInfo.emplace_back( worker->device.name, worker->active ? worker->dutyCycle.load() : 0.0 );
+            double targetSumPct = 0.0;
+            for ( size_t i = 0; i < amdGpuWorkers.size(); ++i ) {
+                auto& worker = amdGpuWorkers[i];
+                double targetAmdPct = worker->goalPercent.load();
+                targetSumPct += targetAmdPct;
+                double busyPct = ( i < amdBusyCounts.size() && amdBusyCounts[i] > 0 )
+                    ? ( amdBusySums[i] / amdBusyCounts[i] )
+                    : energyMonitor.sampleAmdGpuUtilizationPercent( i );
+                worker->loadPercent.store( busyPct );
+                if ( worker->active && busyPct >= 0.0 ) {
+                    double duty = worker->dutyCycle.load();
+                    double errPct = targetAmdPct - busyPct;
+                    if ( std::abs( errPct ) > 1.5 ) {
+                        double stepDelta = std::clamp( errPct * 0.0035, -0.04, 0.04 );
+                        duty = std::clamp( duty + stepDelta, 0.02, 1.0 );
+                        worker->dutyCycle.store( duty );
+                    };
+                    amdInfo.emplace_back( worker->device.name, busyPct / 100.0 );
+                } else {
+                    amdInfo.emplace_back( worker->device.name, worker->active ? worker->dutyCycle.load() : 0.0 );
+                };
+            };
+            if ( !amdGpuWorkers.empty() ) {
+                amdTargetFraction = std::clamp( ( targetSumPct / amdGpuWorkers.size() ) / 100.0, 0.0, 1.0 );
             };
 #endif
 
@@ -456,7 +637,8 @@ private:
             EnergyMetrics metrics = energyMonitor.calculateMetrics(
                 currentCpuLoad, targetCpuLoad, cpuCount,
                 gpuAvailable, gpuLoad, targetGpu,
-                amdInfo
+                amdInfo,
+                amdTargetFraction
             );
             
             printStatus( currentCpuLoad, targetCpuLoad, activeCount, gpuLoad, metrics );
@@ -464,38 +646,44 @@ private:
     };
     
     void printStatus( double currentCpu, double targetCpu, int activeCpuThreads, double gpuLoad, const EnergyMetrics& metrics ) {
-        std::cout << "[Status]" << std::endl;
-        std::cout << "  CPU Load: " << std::fixed << std::setprecision(1) << currentCpu
-                  << " / Goal: " << targetCpu << " threads"
-                  << " | Active Workers: " << activeCpuThreads << "/" << cpuThreadStates.size();
+        std::ostringstream oss;
+        oss << "[Status]\n";
+        oss << "  CPU Load: " << std::fixed << std::setprecision(1) << currentCpu
+            << " / Goal: " << targetCpu << " threads"
+            << " | Active Workers: " << activeCpuThreads << "/" << cpuThreadStates.size();
         if ( metrics.cpuTemp > 0.0 ) {
-            std::cout << " | Temp: " << formatTemp( metrics.cpuTemp );
+            oss << " | Temp: " << formatTemp( metrics.cpuTemp );
         };
-        std::cout << " | Power: " << metrics.cpuPower << " W" 
-                  << ( metrics.cpuPowerEstimated ? " (est.)" : "" ) << std::endl;
+        oss << " | Power: " << metrics.cpuPower << " W"
+            << ( metrics.cpuPowerEstimated ? " (est.)" : "" ) << "\n";
         
         if ( gpuAvailable ) {
-            std::cout << "  GPU Load: " << gpuLoad << " / Goal: " << gpuGoal.load() 
-                      << " | Duty Cycle: " << std::setprecision(2) << gpuDutyCycle.load();
+            oss << "  GPU Load: " << gpuLoad << " / Goal: " << gpuGoal.load()
+                << " | Duty Cycle: " << std::setprecision(2) << gpuDutyCycle.load();
             if ( metrics.gpuTemp > 0.0 ) {
-                std::cout << " | Temp: " << formatTemp( metrics.gpuTemp );
+                oss << " | Temp: " << formatTemp( metrics.gpuTemp );
             };
-            std::cout << " | Power: " << std::setprecision(1) << metrics.gpuPower << " W" << std::endl;
+            oss << " | Power: " << std::setprecision(1) << metrics.gpuPower << " W\n";
         };
 
 #ifdef ENABLE_VULKAN
         for ( size_t i = 0; i < amdGpuWorkers.size(); ++i ) {
             const auto& worker = amdGpuWorkers[i];
-            std::cout << "  AMD Vulkan GPU: " << worker->device.name
-                      << " | Active: " << ( worker->active ? "Yes" : "No" )
-                      << " | Duty Cycle: " << std::setprecision(2) << worker->dutyCycle.load();
+            double loadPct = worker->loadPercent.load();
+            oss << "  AMD Vulkan GPU: " << worker->device.name;
+            if ( loadPct >= 0.0 ) {
+                oss << " | Load: " << std::setprecision(1) << loadPct << "% / Goal: " << worker->goalPercent.load() << "%";
+            } else {
+                oss << " | Active: " << ( worker->active ? "Yes" : "No" );
+            };
+            oss << " | Duty Cycle: " << std::setprecision(2) << worker->dutyCycle.load();
             if ( i < metrics.amdGpuTemps.size() && metrics.amdGpuTemps[i] > 0.0 ) {
-                std::cout << " | Temp: " << formatTemp( metrics.amdGpuTemps[i] );
+                oss << " | Temp: " << formatTemp( metrics.amdGpuTemps[i] );
             };
             if ( i < metrics.amdGpuPowers.size() && metrics.amdGpuPowers[i] > 0.0 ) {
-                std::cout << " | Power: " << std::setprecision(1) << metrics.amdGpuPowers[i] << " W";
+                oss << " | Power: " << std::setprecision(1) << metrics.amdGpuPowers[i] << " W";
             };
-            std::cout << std::endl;
+            oss << "\n";
         };
 #endif
         
@@ -516,42 +704,96 @@ private:
 #endif
 
         if ( !thermalWarnings.empty() ) {
-            std::cout << "  >>> [THERMAL WARNING] Hardware temperature cap exceeded! <<<" << std::endl;
+            oss << "  >>> [THERMAL WARNING] Hardware temperature cap exceeded! <<<\n";
             for ( const auto& warn : thermalWarnings ) {
-                std::cout << "  >>> [WARNING] " << warn << "!" << std::endl;
+                oss << "  >>> [WARNING] " << warn << "!\n";
             };
         };
 
-        std::cout << "  [Energy Efficiency & Heat Metrics]" << std::endl;
-        std::cout << "    Total Thermal Power: " << std::setprecision(1) << metrics.totalPowerWatts << " W"
-                  << " (" << metrics.totalHeatBtuPerHour << " BTU/h heat output)" << std::endl;
+        oss << "  [Energy Efficiency & Heat Metrics]\n";
+        oss << "    Total Thermal Power: " << std::setprecision(1) << metrics.totalPowerWatts << " W"
+            << " (" << metrics.totalHeatBtuPerHour << " BTU/h heat output)\n";
         
-        std::cout << "    CPU Heat/Watt: " << std::setprecision(3) << metrics.cpuHeatPerWatt << " threads/W"
-                  << " | Efficiency Score: " << std::setprecision(1) << metrics.cpuEfficiencyScore << "/100" << std::endl;
+        oss << "    CPU Heat/Watt: " << std::setprecision(3) << metrics.cpuHeatPerWatt << " threads/W"
+            << " | Efficiency Score: " << std::setprecision(1) << metrics.cpuEfficiencyScore << "/100\n";
         
         if ( gpuAvailable ) {
-            std::cout << "    GPU Heat/Watt: " << std::setprecision(2) << metrics.gpuHeatPerWatt << " SMs/W"
-                      << " | Efficiency Score: " << std::setprecision(1) << metrics.gpuEfficiencyScore << "/100" << std::endl;
+            oss << "    GPU Heat/Watt: " << std::setprecision(2) << metrics.gpuHeatPerWatt << " SMs/W"
+                << " | Efficiency Score: " << std::setprecision(1) << metrics.gpuEfficiencyScore << "/100\n";
         };
 
 #ifdef ENABLE_VULKAN
         if ( !amdGpuWorkers.empty() && metrics.amdHeatPerWatt > 0.0 ) {
-            std::cout << "    AMD GPU Heat/Watt: " << std::setprecision(3) << metrics.amdHeatPerWatt << " duty/W"
-                      << " | Efficiency Score: " << std::setprecision(1) << metrics.amdEfficiencyScore << "/100" << std::endl;
+            oss << "    AMD GPU Heat/Watt: " << std::setprecision(3) << metrics.amdHeatPerWatt << " duty/W"
+                << " | Efficiency Score: " << std::setprecision(1) << metrics.amdEfficiencyScore << "/100\n";
         };
 #endif
 
-        std::cout << "    Thermodynamic Heat-per-Watt: 3.412 BTU/Wh (1.000 W_heat/W_elec)"
-                  << " | Overall Heating Score: " << std::setprecision(1) << metrics.overallEfficiencyScore << "/100" << std::endl;
-        std::cout << "    Heater Benchmark Comparisons (3.412 BTU/Wh thermal conversion):" << std::endl;
-        std::cout << "      - vs. Resistive Electric Space Heater: 100.0% parity (3.412 BTU/Wh)" << std::endl;
-        std::cout << "      - vs. Standard Gas Furnace (80% AFUE):  125.0% on-site eff. (vs. 2.730 BTU/Wh-eq)" << std::endl;
-        std::cout << "      - vs. High-Eff Condensing Gas (96%):    104.2% on-site eff. (vs. 3.276 BTU/Wh-eq)" << std::endl;
-        std::cout << "      - vs. Air-Source Heat Pump (COP 3.0):    33.3% heat moved (vs. 10.236 BTU/Wh)" << std::endl;
-        std::cout << "    Cumulative Heat Delivered: " << std::setprecision(1) << metrics.totalJoules / 1000.0 << " kJ"
-                  << " (" << metrics.totalBtu << " BTU / " << std::setprecision(4) << metrics.totalKwh << " kWh)" << std::endl;
+        oss << "    Thermodynamic Heat-per-Watt: 3.412 BTU/Wh (1.000 W_heat/W_elec)"
+            << " | Overall Heating Score: " << std::setprecision(1) << metrics.overallEfficiencyScore << "/100\n";
+        oss << "    Heater Benchmark Comparisons (3.412 BTU/Wh thermal conversion):\n";
+        oss << "      - vs. Resistive Electric Space Heater: 100.0% parity (3.412 BTU/Wh)\n";
+        oss << "      - vs. Standard Gas Furnace (80% AFUE):  125.0% on-site eff. (vs. 2.730 BTU/Wh-eq)\n";
+        oss << "      - vs. High-Eff Condensing Gas (96%):    104.2% on-site eff. (vs. 3.276 BTU/Wh-eq)\n";
+        oss << "      - vs. Air-Source Heat Pump (COP 3.0):    33.3% heat moved (vs. 10.236 BTU/Wh)\n";
+        oss << "    Cumulative Heat Delivered: " << std::setprecision(1) << metrics.totalJoules / 1000.0 << " kJ"
+            << " (" << metrics.totalBtu << " BTU / " << std::setprecision(4) << metrics.totalKwh << " kWh)\n";
+        if ( costPerKwh > 0.0 ) {
+            oss << "    Cumulative Energy Cost:    $" << std::fixed << std::setprecision(6) << metrics.totalCost
+                << " (@ $" << std::setprecision(5) << costPerKwh << "/kWh)\n";
+        };
         
-        std::cout << "---" << std::endl;
+        oss << "---\n";
+
+        std::lock_guard<std::mutex> lock( outputMutex );
+        if ( !running ) return;
+
+        if ( !inPlaceRedraw ) {
+            std::cout << oss.str() << std::flush;
+            return;
+        };
+
+        oss << "Press Enter to stop...";
+        const std::string raw = oss.str();
+
+        TerminalSize term = getTerminalSize();
+        int maxCols = ( term.cols > 1 ) ? ( term.cols - 1 ) : 0;
+
+        std::vector<std::string> physicalLines;
+        std::size_t startPos = 0;
+        while ( startPos <= raw.size() ) {
+            std::size_t nlPos = raw.find( '\n', startPos );
+            if ( nlPos == std::string::npos ) {
+                appendWrappedLines( raw.substr( startPos ), maxCols, physicalLines );
+                break;
+            };
+            appendWrappedLines( raw.substr( startPos, nlPos - startPos ), maxCols, physicalLines );
+            startPos = nlPos + 1;
+            if ( startPos == raw.size() ) break;
+        };
+
+        if ( term.rows >= 2 && static_cast<int>( physicalLines.size() ) > term.rows ) {
+            std::string promptLine = physicalLines.back();
+            physicalLines.resize( static_cast<std::size_t>( term.rows - 1 ) );
+            physicalLines.push_back( std::move( promptLine ) );
+        };
+
+        std::ostringstream ansiOut;
+        ansiOut << "\r";
+        if ( prevCursorUp > 0 ) {
+            ansiOut << "\033[" << prevCursorUp << "A";
+        };
+
+        for ( std::size_t i = 0; i < physicalLines.size(); ++i ) {
+            ansiOut << physicalLines[i] << "\033[K";
+            if ( i + 1 < physicalLines.size() ) {
+                ansiOut << "\n";
+            };
+        };
+        ansiOut << "\033[J";
+        prevCursorUp = static_cast<int>( physicalLines.size() ) - 1;
+
+        std::cout << ansiOut.str() << std::flush;
     };
     
 #ifdef ENABLE_CUDA
@@ -565,21 +807,32 @@ private:
         
         const int blockSize = 256;
         const int gridSize = 1024;
-        const int iterations = 100000;
+        const int iterations = 25000;
+        double idleDebtUs = 0.0;
         
         while ( running ) {
             double duty = gpuDutyCycle.load();
             
             if ( duty > 0.01 ) {
+                auto t0 = std::chrono::steady_clock::now();
                 launchGpuKernel( ctx, gridSize, blockSize, iterations );
+                double workUs = std::chrono::duration<double, std::micro>( std::chrono::steady_clock::now() - t0 ).count();
                 
-                if ( duty < 0.99 ) {
-                    int sleepMs = static_cast<int>( 50.0 * ( 1.0 - duty ) );
-                    if ( sleepMs > 0 ) {
-                        std::this_thread::sleep_for( std::chrono::milliseconds( sleepMs ) );
+                if ( duty < 1.0 ) {
+                    double desiredIdleUs = ( workUs * ( 1.0 - duty ) / duty ) - idleDebtUs;
+                    if ( desiredIdleUs >= 250.0 ) {
+                        auto sleepStart = std::chrono::steady_clock::now();
+                        std::this_thread::sleep_for( std::chrono::microseconds( static_cast<long long>( std::min( desiredIdleUs, 200000.0 ) ) ) );
+                        double actualIdleUs = std::chrono::duration<double, std::micro>( std::chrono::steady_clock::now() - sleepStart ).count();
+                        idleDebtUs = std::clamp( actualIdleUs - desiredIdleUs, -50000.0, 50000.0 );
+                    } else {
+                        idleDebtUs = std::clamp( -desiredIdleUs, -50000.0, 50000.0 );
                     };
+                } else {
+                    idleDebtUs = 0.0;
                 };
             } else {
+                idleDebtUs = 0.0;
                 std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
             };
         };
@@ -601,26 +854,37 @@ private:
         };
 
         const int blockSize = 256;
-        const int gridSize = 1024;
-        const int iterations = 100000;
+        const int gridSize = 32;
+        const int iterations = 4500;
+        double idleDebtUs = 0.0;
         worker->active = true;
 
         while ( running ) {
             double duty = worker->dutyCycle.load();
 
             if ( duty > 0.01 ) {
+                auto t0 = std::chrono::steady_clock::now();
                 if ( !launchAmdVulkanKernel( context, gridSize, blockSize, iterations ) ) {
                     std::cerr << "AMD Vulkan GPU worker stopped after a failed dispatch: " << worker->device.name << std::endl;
                     break;
                 };
+                double workUs = std::chrono::duration<double, std::micro>( std::chrono::steady_clock::now() - t0 ).count();
 
-                if ( duty < 0.99 ) {
-                    int sleepMs = static_cast<int>( 50.0 * ( 1.0 - duty ) );
-                    if ( sleepMs > 0 ) {
-                        std::this_thread::sleep_for( std::chrono::milliseconds( sleepMs ) );
+                if ( duty < 1.0 ) {
+                    double desiredIdleUs = ( workUs * ( 1.0 - duty ) / duty ) - idleDebtUs;
+                    if ( desiredIdleUs >= 250.0 ) {
+                        auto sleepStart = std::chrono::steady_clock::now();
+                        std::this_thread::sleep_for( std::chrono::microseconds( static_cast<long long>( std::min( desiredIdleUs, 200000.0 ) ) ) );
+                        double actualIdleUs = std::chrono::duration<double, std::micro>( std::chrono::steady_clock::now() - sleepStart ).count();
+                        idleDebtUs = std::clamp( actualIdleUs - desiredIdleUs, -50000.0, 50000.0 );
+                    } else {
+                        idleDebtUs = std::clamp( -desiredIdleUs, -50000.0, 50000.0 );
                     };
+                } else {
+                    idleDebtUs = 0.0;
                 };
             } else {
+                idleDebtUs = 0.0;
                 std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
             };
         };
@@ -631,8 +895,12 @@ private:
 #endif
 
 public:
-    BusyWork( double cpuGoalThreads, double gpuGoalThreads, int gpuThreads = 1, bool enableAmdGpu = true, double maxTemp = 90.0 )
-        : cpuMonitor( std::thread::hardware_concurrency() ), maxTempCap( maxTemp > 0.0 ? maxTemp : 90.0 ) {
+    BusyWork( double cpuGoalThreads, double gpuGoalThreads, int gpuThreads = 1, bool enableAmdGpu = true, double maxTemp = 90.0, double costKwh = 0.0, bool forceScroll = false, double amdGoalInput = -1.0 )
+        : cpuMonitor( std::thread::hardware_concurrency() ),
+          maxTempCap( maxTemp > 0.0 ? maxTemp : 90.0 ),
+          costPerKwh( costKwh ),
+          inPlaceRedraw( !forceScroll && supportsAnsiRedraw() ) {
+        energyMonitor.setCostPerKwh( costPerKwh );
         cpuCount = std::thread::hardware_concurrency();
         gpuThreadCount = gpuThreads;
         
@@ -640,8 +908,8 @@ public:
         if ( cpuGoalThreads > 0 ) {
             cpuGoal = cpuGoalThreads;
         } else {
-            // Default: cpucount-1 threads
-            cpuGoal = static_cast<double>( cpuCount - 1 );
+            // Default: 95% of CPU threads
+            cpuGoal = static_cast<double>( cpuCount ) * 0.95;
         };
         
         // Query GPU capabilities
@@ -666,14 +934,32 @@ public:
         ( void )enableAmdGpu;
 #endif
         
-        // GPU goal is "number of SMs worth of load"
+        // GPU goal is "number of SMs worth of load" (default 90% discrete, 85% integrated AMD)
         if ( gpuGoalThreads > 0 ) {
             gpuGoal = gpuGoalThreads;
+            if ( gpuAvailable && gpuCoreCount > 0 ) {
+                double ratio = std::clamp( gpuGoalThreads / static_cast<double>( gpuCoreCount ), 0.0, 1.0 );
+                gpuDutyCycle = ratio;
+#ifdef ENABLE_VULKAN
+                if ( amdGoalInput < 0.0 ) {
+                    amdGoalOverridePercent = ratio * 100.0;
+                };
+#endif
+            };
         } else if ( gpuAvailable && gpuCoreCount > 0 ) {
-            gpuGoal = static_cast<double>( gpuCoreCount - 1 );
+            gpuGoal = static_cast<double>( gpuCoreCount ) * 0.90;
+            gpuDutyCycle = 0.90;
         } else {
-            gpuGoal = 1.0;
+            gpuGoal = 0.90;
+            gpuDutyCycle = 0.90;
         };
+#ifdef ENABLE_VULKAN
+        if ( amdGoalInput >= 0.0 ) {
+            amdGoalOverridePercent = ( amdGoalInput <= 1.0 && amdGoalInput > 0.0 ) ? ( amdGoalInput * 100.0 ) : std::clamp( amdGoalInput, 0.0, 100.0 );
+        };
+#else
+        ( void )amdGoalInput;
+#endif
     };
     
     void printCapabilities() {
@@ -691,7 +977,8 @@ public:
         if ( amdGpuEnabled ) {
             std::cout << "AMD Vulkan GPUs: " << amdGpuDevices.size() << std::endl;
             for ( const auto& device : amdGpuDevices ) {
-                std::cout << "  - " << device.name << " (physical device " << device.physicalDeviceIndex << ")" << std::endl;
+                std::cout << "  - " << device.name << " (physical device " << device.physicalDeviceIndex
+                          << ", " << ( device.dedicatedComputeQueue ? "async compute queue" : "shared compute queue" ) << ")" << std::endl;
             };
         } else {
             std::cout << "AMD Vulkan GPUs: Disabled" << std::endl;
@@ -701,9 +988,19 @@ public:
         std::cout << "Max Temperature Cap: " << formatTemp( maxTempCap ) << " (warning threshold)" << std::endl;
         
         std::cout << "\n=== Current Configuration ===" << std::endl;
-        std::cout << "CPU Goal: " << cpuGoal.load() << " threads" << std::endl;
-        std::cout << "GPU Goal: " << gpuGoal.load() << " (duty units)" << std::endl;
+        std::cout << "CPU Goal: " << cpuGoal.load() << " threads (" << std::fixed << std::setprecision(1) << ( cpuCount > 0 ? ( cpuGoal.load() / cpuCount ) * 100.0 : 0.0 ) << "%)" << std::endl;
+        std::cout << "GPU Goal: " << gpuGoal.load() << " (duty units" << ( gpuAvailable && gpuCoreCount > 0 ? ", " + std::to_string( static_cast<int>( std::round( ( gpuGoal.load() / gpuCoreCount ) * 100.0 ) ) ) + "%" : "" ) << ")" << std::endl;
+#ifdef ENABLE_VULKAN
+        if ( amdGpuEnabled && !amdGpuDevices.empty() ) {
+            double displayGoal = ( amdGoalOverridePercent >= 0.0 ) ? amdGoalOverridePercent : 90.0;
+            std::cout << "AMD GPU Goal: " << std::fixed << std::setprecision(1) << displayGoal << "%" << std::endl;
+        };
+#endif
         std::cout << "GPU Worker Threads: " << gpuThreadCount << std::endl;
+        if ( costPerKwh > 0.0 ) {
+            std::cout << "Electricity Cost: $" << std::fixed << std::setprecision(5) << costPerKwh << " / kWh" << std::endl;
+        };
+        std::cout << "Display Mode: " << ( inPlaceRedraw ? "In-place terminal redraw (--scroll for scrolling output)" : "Scrolling output" ) << std::endl;
         std::cout << "=========================" << std::endl;
     };
     
@@ -715,14 +1012,15 @@ public:
         printCapabilities();
         std::cout << "\nStarting workload..." << std::endl;
         
-        // Start CPU threads - create max threads, control via active flags
-        int threadsToStart = ( cpuCount > 1 ) ? ( cpuCount - 1 ) : 1;
+        // Start CPU threads - create worker pool, initially activate ~target count
+        int threadsToStart = ( cpuCount > 1 ) ? std::max( cpuCount - 1, std::min( cpuCount, static_cast<int>( std::ceil( cpuGoal.load() ) ) ) ) : 1;
+        int initialActive = std::clamp( static_cast<int>( std::round( cpuGoal.load() ) ), 0, threadsToStart );
         for ( int i = 0; i < threadsToStart; ++i ) {
-            cpuThreadStates.push_back( std::make_unique<std::atomic<bool>>( true ) );
+            cpuThreadStates.push_back( std::make_unique<std::atomic<bool>>( i < initialActive ) );
             cpuThreads.emplace_back( &BusyWork::cpuWork, this, i, cpuThreadStates.back().get() );
         };
         
-        std::cout << "Started " << threadsToStart << " CPU worker threads" << std::endl;
+        std::cout << "Started " << threadsToStart << " CPU worker threads (" << initialActive << " active)" << std::endl;
         
         // Start GPU threads if available
         if ( gpuAvailable && gpuThreadCount > 0 ) {
@@ -739,7 +1037,9 @@ public:
 #ifdef ENABLE_VULKAN
         if ( amdGpuEnabled ) {
             for ( const auto& device : amdGpuDevices ) {
-                amdGpuWorkers.push_back( std::make_unique<AmdGpuWorker>( device ) );
+                double targetPct = ( amdGoalOverridePercent >= 0.0 ) ? amdGoalOverridePercent : 90.0;
+                double initialAmdDuty = std::clamp( targetPct / 100.0, 0.02, 1.0 );
+                amdGpuWorkers.push_back( std::make_unique<AmdGpuWorker>( device, targetPct, initialAmdDuty ) );
                 amdGpuThreads.emplace_back( &BusyWork::amdGpuWorker, this, amdGpuWorkers.back().get() );
             };
             if ( !amdGpuThreads.empty() ) {
@@ -781,8 +1081,23 @@ public:
     };
     
     void waitForSignal() {
-        std::cout << "Press Enter to stop..." << std::endl;
-        std::cin.get();
+        {
+            std::lock_guard<std::mutex> lock( outputMutex );
+            if ( inPlaceRedraw ) {
+                std::cout << "Press Enter to stop...\033[K" << std::flush;
+                prevCursorUp = 0;
+            } else {
+                std::cout << "Press Enter to stop..." << std::endl;
+            };
+        }
+        int ch = std::cin.get();
+        {
+            std::lock_guard<std::mutex> lock( outputMutex );
+            running = false;
+            if ( inPlaceRedraw && ch == EOF ) {
+                std::cout << "\n" << std::flush;
+            };
+        }
         stop();
     };
 };
@@ -791,11 +1106,14 @@ void printUsage( const char* programName ) {
     std::cout << "Usage: " << programName << " [OPTIONS]" << std::endl;
     std::cout << "\nGenerate CPU and GPU heat through controlled computational workload." << std::endl;
     std::cout << "\nOptions:" << std::endl;
-    std::cout << "  --cpugoal N          CPU load goal in threads (default: cpucount-1)" << std::endl;
-    std::cout << "  --gpugoal N          GPU load goal in SMs/cores (default: smcount-1)" << std::endl;
+    std::cout << "  --cpugoal N          CPU load goal in threads (default: 95% of cpucount)" << std::endl;
+    std::cout << "  --gpugoal N          NVIDIA GPU load goal in SMs/cores (default: 90%)" << std::endl;
+    std::cout << "  --amdgoal N          AMD Vulkan GPU load goal in % or 0-1 (default: 90%)" << std::endl;
     std::cout << "  --gputhreads N       Number of GPU worker threads (default: 1)" << std::endl;
     std::cout << "  --no-amd-gpu         Disable automatic AMD Vulkan compute workers" << std::endl;
     std::cout << "  -m, --max-temp N     Max temperature cap in °C before warnings (default: 90.0)" << std::endl;
+    std::cout << "  -k, --kwh N          Cost of electricity per kWh in dollars (e.g. 0.11977)" << std::endl;
+    std::cout << "  -s, --scroll         Scroll status updates instead of redrawing in place" << std::endl;
     std::cout << "  -h, --help           Show this help message" << std::endl;
     std::cout << "\nRun without arguments to see system capabilities." << std::endl;
 };
@@ -803,17 +1121,24 @@ void printUsage( const char* programName ) {
 int main( int argc, char* argv[] ) {
     double cpuGoal = -1.0;  // -1 means use default
     double gpuGoal = -1.0;  // -1 means use default
+    double amdGoal = -1.0;  // -1 means use default
     int gpuThreads = 1;
     bool enableAmdGpu = true;
     double maxTemp = 90.0;
+    double costPerKwh = 0.0;
+    bool forceScroll = false;
     
     static struct option longOptions[] = {
         { "cpugoal", required_argument, 0, 'c' },
         { "gpugoal", required_argument, 0, 'g' },
+        { "amdgoal", required_argument, 0, 'A' },
         { "gputhreads", required_argument, 0, 't' },
         { "no-amd-gpu", no_argument, 0, 'a' },
         { "max-temp", required_argument, 0, 'm' },
         { "tempcap", required_argument, 0, 'm' },
+        { "kwh", required_argument, 0, 'k' },
+        { "cost-per-kwh", required_argument, 0, 'k' },
+        { "scroll", no_argument, 0, 's' },
         { "help", no_argument, 0, 'h' },
         { 0, 0, 0, 0 }
     };
@@ -821,13 +1146,16 @@ int main( int argc, char* argv[] ) {
     int opt;
     int optionIndex = 0;
     
-    while ( ( opt = getopt_long( argc, argv, "hc:g:t:m:a", longOptions, &optionIndex ) ) != -1 ) {
+    while ( ( opt = getopt_long( argc, argv, "hc:g:A:t:m:ak:s", longOptions, &optionIndex ) ) != -1 ) {
         switch ( opt ) {
             case 'c':
                 cpuGoal = std::stod( optarg );
                 break;
             case 'g':
                 gpuGoal = std::stod( optarg );
+                break;
+            case 'A':
+                amdGoal = std::stod( optarg );
                 break;
             case 't':
                 gpuThreads = std::stoi( optarg );
@@ -838,6 +1166,21 @@ int main( int argc, char* argv[] ) {
             case 'm':
                 maxTemp = std::stod( optarg );
                 break;
+            case 'k':
+                try {
+                    costPerKwh = std::stod( optarg );
+                    if ( costPerKwh < 0.0 ) {
+                        std::cerr << "Error: Electricity cost per kWh cannot be negative." << std::endl;
+                        return 1;
+                    }
+                } catch ( const std::exception& e ) {
+                    std::cerr << "Error: Invalid value for electricity cost per kWh: " << optarg << std::endl;
+                    return 1;
+                }
+                break;
+            case 's':
+                forceScroll = true;
+                break;
             case 'h':
                 printUsage( argv[0] );
                 return 0;
@@ -847,7 +1190,7 @@ int main( int argc, char* argv[] ) {
         };
     };
     
-    BusyWork busy( cpuGoal, gpuGoal, gpuThreads, enableAmdGpu, maxTemp );
+    BusyWork busy( cpuGoal, gpuGoal, gpuThreads, enableAmdGpu, maxTemp, costPerKwh, forceScroll, amdGoal );
     busy.start();
     busy.waitForSignal();
     

@@ -162,9 +162,7 @@ make clean && make
 
 ### 📝 Notes
 
-- CPU goal is system-wide utilization (0.0 to 1.0)
-- Default CPU goal: (N-1)/N where N = core count
-- GPU goal is device utilization (0.0 to 1.0)
-- Default GPU goal: 0.99 (maximum)
-- Monitor loop runs every 5 seconds
-- Hysteresis: ±2% for CPU, ±5% for GPU
+- CPU goal is system-wide utilization in threads (default: 95% of core count)
+- GPU goal is device utilization (default: 90% on both NVIDIA CUDA and AMD Vulkan GPUs; `--amdgoal` overrides AMD)
+- Monitor loop runs every 5 seconds (with 100 ms AMD `gpu_busy_percent` averaging)
+- Hysteresis: ±0.5 threads for CPU, ±2% for GPUs

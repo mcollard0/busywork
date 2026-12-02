@@ -52,7 +52,7 @@ $(TARGET): $(MAIN_OBJECT) $(GPU_OBJECTS) $(VULKAN_OBJECTS) $(VULKAN_SHADER)
 	$(CXX) $(CXXFLAGS) -o $@ $(MAIN_OBJECT) $(GPU_OBJECTS) $(VULKAN_OBJECTS) $(LDFLAGS)
 	@echo $(BUILD_MSG)
 
-$(BUILD_DIR)/main.o: $(SRC_DIR)/main.cpp $(SRC_DIR)/gpu_worker.h
+$(BUILD_DIR)/main.o: $(SRC_DIR)/main.cpp $(SRC_DIR)/gpu_worker.h $(SRC_DIR)/amd_vulkan_worker.h
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 ifeq ($(CUDA_AVAILABLE),yes)

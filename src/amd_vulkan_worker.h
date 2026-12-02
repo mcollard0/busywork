@@ -10,6 +10,8 @@ struct AmdVulkanContext;
 struct AmdVulkanDevice {
     uint32_t physicalDeviceIndex;
     std::string name;
+    bool isIntegrated = false;
+    bool dedicatedComputeQueue = false;
 };
 
 std::vector<AmdVulkanDevice> enumerateAmdVulkanDevices();

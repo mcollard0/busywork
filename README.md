@@ -16,6 +16,8 @@ The application serves as a computational heater by:
 - Tracking energy efficiency metrics and displaying "heat per watt" efficiency scores
 - Comparing thermal yield (BTU/Wh) and percentage efficiency across heater types (electric, gas, heat pump)
 - Calculating cumulative heat delivered to the room (in kJ, BTU, and kWh)
+- Calculating and displaying cumulative electricity cost on every update (`--kwh`)
+- Redrawing status updates in place on ANSI-capable terminals (with automatic fallback when redirected and `--scroll` override)
 - Dynamically adjusting workload to match user-specified goals
 - Providing graceful shutdown and comprehensive status reporting
 
@@ -24,11 +26,11 @@ The application serves as a computational heater by:
 | Component | Technology |
 |-----------|------------|
 | **Primary Language** | C\+\+17 |
-| **GPU Language** | CUDA (C\+\+14) |
+| **GPU Languages** | CUDA (C\+\+14), GLSL Compute Shader (SPIR-V via `glslc`) |
 | **Build System** | GNU Make |
 | **Threading** | C\+\+ Standard Library threads, pthread |
-| **GPU APIs** | CUDA Runtime, NVML (NVIDIA Management Library) |
-| **Platform** | Linux (uses `/proc/stat` for CPU monitoring) |
+| **GPU APIs** | CUDA Runtime, NVML (NVIDIA Management Library), Vulkan Compute |
+| **Platform** | Linux (`/proc/stat`, `hwmon`, and `intel-rapl` sysfs) |
 
 ## Architecture
 
@@ -79,9 +81,9 @@ flowchart TD
         MonitorLoop --> SampleMetrics["Sample Load, Power & Temperatures<br/>(CPU, NVIDIA NVML, AMD hwmon)"]
         SampleMetrics --> CheckThermal{"Any Temp >= Max Cap?<br/>(Default: 90.0°C / 194.0°F)"}
         CheckThermal -- "Yes" --> EmitWarning["Emit [THERMAL WARNING] Alerts<br/>Display temps in °C and °F"]
-        CheckThermal -- "No" --> CalcScores["Calculate Heat-per-Watt Scores<br/>CPU threads/W, GPU SMs/W, Thermodynamic BTU/Wh"]
+        CheckThermal -- "No" --> CalcScores["Calculate Heat-per-Watt & Energy Cost<br/>CPU threads/W, GPU SMs/W, BTU/Wh, Cost ($)"]
         EmitWarning --> CalcScores
-        CalcScores --> PrintStatus["Print [Status] & Energy Metrics<br/>All temperatures formatted in °C and °F"]
+        CalcScores --> PrintStatus["Print [Status] & Energy Metrics<br/>Temps (°C/°F), Power, Heat & Cumulative Cost"]
         PrintStatus --> Feedback["Adjust Active CPU Threads & GPU Duty Cycles<br/>(±0.5 thread / ±5% hysteresis)"]
         Feedback --> MonitorLoop
     end
@@ -126,6 +128,7 @@ Continuously samples hardware sensors and tracks power dissipation, temperatures
   - **Thermodynamic Heating Rating**: Formally verifies electrical-to-thermal dissipation rating ($1.000\text{ W}_{\text{heat}}/\text{W}_{\text{elec}} = 3.412\text{ BTU/Wh}$).
   - **Overall Heating Score**: Computes a power-weighted composite efficiency score (0–100) reflecting target heat fulfillment across all active components.
   - **Cumulative Thermal Energy**: Integrates instantaneous thermal power over elapsed time to display total heat delivered in kJ, BTU, and kWh.
+  - **Cumulative Electricity Cost**: Tracks cumulative cost (`totalKwh * costPerKwh`) in IEEE-754 `double` precision (53-bit mantissa) when `--kwh` is provided, formatted to micro-dollar (`$0.000001`) precision on every 5-second update.
 
 ### Control Algorithms
 
@@ -141,19 +144,16 @@ Every 5 seconds:
 
 #### GPU Load Control
 ```
-Continuous per-worker loop:
-  1. Launch CUDA kernel (gridSize=1024, blockSize=256, iterations=100000)
-  2. Synchronize GPU
-  3. Query GPU utilization via NVML (percentage)
-  4. If load < target - 0.5: duty_cycle += 0.05
-  5. If load > target + 0.5: duty_cycle -= 0.05
-  6. Sleep for (1 - duty_cycle) × 50ms
+Continuous per-worker loop (90% default target):
+  1. Launch short CUDA kernel slice (gridSize=1024, blockSize=256, iterations=25000) and measure duration workUs
+  2. Sleep for workUs × (1 - duty_cycle) / duty_cycle so desktop paint and video decode never stall
+  3. Every 5s, query GPU utilization via NVML and step duty_cycle by ±0.03 (±2% hysteresis)
 ```
 
-The GPU duty cycle ranges from 0.0 (idle) to 1.0 (continuous work), controlling the work/sleep ratio.
+The GPU duty cycle ranges from 0.0 (idle) to 1.0 (continuous work), controlling the exact measured work/sleep ratio.
 
 #### AMD Vulkan Control
-AMD Vulkan workers are automatic when eligible devices are found. They start at a continuous duty cycle because RADV does not expose an NVML-equivalent utilization API to this application. `--gpugoal` applies only to CUDA/NVML workers; AMD status reports device name, worker activity, and duty cycle rather than a hardware-utilization percentage.
+AMD Vulkan workers are automatic when eligible devices are found (default target **90%**, overrideable via `--amdgoal`). Each worker selects a dedicated async compute queue family when available, reuses a pre-recorded command buffer with `VkFence` waits, paces dispatches (`32 × 256 × 4500`) using an oversleep-compensated duty accumulator (`idleDebtUs`), and adjusts `dutyCycle` every 5 seconds using fifty 100 ms samples from `amdgpu` sysfs `device/gpu_busy_percent`.
 
 ## Build System
 
@@ -170,7 +170,7 @@ The Makefile implements conditional compilation:
 ### Command-Line Interface
 
 ```bash
-# Default: (N-1) CPU threads at maximum, GPU at 99% if available
+# Default: 95% CPU load, 90% load on all detected NVIDIA and AMD GPUs
 ./busywork
 
 # Specify CPU goal in "threads worth" (load average style)
@@ -187,39 +187,75 @@ The Makefile implements conditional compilation:
 
 # Set max temperature warning cap in °C (default: 90.0°C)
 ./busywork --max-temp 80.0
+
+# Track electricity cost with cost per kWh
+./busywork --kwh 0.11977
+
+# Force classic scrolling output in an interactive terminal
+./busywork --scroll
 ```
 
 **Parameter Notes**:
-- `--cpugoal`: Load goal measured as "number of threads worth" (float, typically 1.0 to `cpu_count`)
-- `--gpugoal`: GPU load goal in SM-equivalent units (float, typically 0.0 to `sm_count`)
+- `--cpugoal`: Load goal measured as "number of threads worth" (float, default 95% of `cpu_count`)
+- `--gpugoal`: NVIDIA GPU load goal in SM-equivalent units (float, default 90% of `sm_count`)
+- `--amdgoal`: AMD Vulkan GPU load goal in `%` or `0.0–1.0` fraction (float, default 90%)
 - `--gputhreads`: Number of host threads launching GPU work (integer, default 1)
 - `--no-amd-gpu`: Disable automatic Vulkan workers for all detected AMD compute-capable GPUs
-- `-m`, `--max-temp`: Maximum temperature threshold in °C before thermal warnings are triggered (float, default 90.0)
+- `-m`, `--max-temp`, `--tempcap`: Maximum temperature threshold in °C before thermal warnings are triggered (float, default 90.0)
+- `-k`, `--kwh`, `--cost-per-kwh`: Electricity cost per kWh in dollars (float, e.g. `0.11977`) to calculate and display cumulative energy cost on every update
+- `-s`, `--scroll`: Force scrolling status output instead of redrawing the `[Status]` block in place on interactive terminals
 
 ### Real-Time Status & Energy Efficiency Metrics
 
-Every 5 seconds during execution, Busywork samples system utilization, temperatures, and power draw to output real-time workload status and energy efficiency scores:
+At startup, `BusyWork::printCapabilities()` summarizes detected hardware, thermal monitoring, and active configuration (including electricity rate and display mode):
+
+```text
+=== System Capabilities ===
+CPU Threads: 32
+GPU Available: Yes
+GPU Multiprocessors (SMs): 6144
+AMD Vulkan GPUs: 1
+  - AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO) (physical device 1)
+Energy & Thermal Monitoring: Active (real-time power, temperature, and heat-per-watt efficiency tracking)
+Max Temperature Cap: 90.0°C (194.0°F) (warning threshold)
+
+=== Current Configuration ===
+CPU Goal: 2 threads
+GPU Goal: 1 (duty units)
+GPU Worker Threads: 1
+Electricity Cost: $0.11977 / kWh
+Display Mode: In-place terminal redraw (--scroll for scrolling output)
+=========================
+```
+
+Every 5 seconds during execution, `BusyWork::printStatus()` samples system utilization, temperatures, and power draw to output real-time workload status, efficiency benchmarks, cumulative heat, and cumulative electricity cost. On interactive terminals (`isatty(STDOUT_FILENO)` with a non-`"dumb"` `TERM`), `printStatus()` rewinds the cursor (`\033[<N>A`) and erases to end-of-line/screen (`\033[K`, `\033[J`) to update the block in place without scrolling; when piped/redirected or started with `--scroll`, each block is appended normally:
 
 ```text
 [Status]
-  CPU Load: 32.0 / Goal: 31.0 threads | Active Workers: 30/31 | Temp: 91.2°C (196.2°F) | Power: 144.0 W (est.)
-  GPU Load: 6144.0 / Goal: 6143.0 | Duty Cycle: 0.95 | Temp: 62.0°C (143.6°F) | Power: 176.3 W
-  AMD Vulkan GPU: AMD Ryzen 9 9950X3D ... | Active: Yes | Duty Cycle: 1.00 | Temp: 47.0°C (116.6°F) | Power: 0.2 W
-  >>> [THERMAL WARNING] Hardware temperature cap exceeded! <<<
-  >>> [WARNING] CPU temperature 91.2°C (196.2°F) exceeded cap (90.0°C (194.0°F))!
+  CPU Load: 31.8 / Goal: 2.0 threads | Active Workers: 29/31 | Temp: 84.6°C (184.3°F) | Power: 143.4 W (est.)
+  GPU Load: 6144.0 / Goal: 1.0 | Duty Cycle: 0.90 | Temp: 56.0°C (132.8°F) | Power: 169.9 W
+  AMD Vulkan GPU: AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO) | Active: Yes | Duty Cycle: 1.00 | Temp: 46.0°C (114.8°F) | Power: 0.2 W
   [Energy Efficiency & Heat Metrics]
-    Total Thermal Power: 320.5 W (1093.5 BTU/h heat output)
+    Total Thermal Power: 313.5 W (1069.9 BTU/h heat output)
     CPU Heat/Watt: 0.222 threads/W | Efficiency Score: 100.0/100
-    GPU Heat/Watt: 34.85 SMs/W | Efficiency Score: 100.0/100
-    AMD GPU Heat/Watt: 5.051 duty/W | Efficiency Score: 100.0/100
+    GPU Heat/Watt: 36.16 SMs/W | Efficiency Score: 100.0/100
+    AMD GPU Heat/Watt: 5.025 duty/W | Efficiency Score: 100.0/100
     Thermodynamic Heat-per-Watt: 3.412 BTU/Wh (1.000 W_heat/W_elec) | Overall Heating Score: 100.0/100
     Heater Benchmark Comparisons (3.412 BTU/Wh thermal conversion):
       - vs. Resistive Electric Space Heater: 100.0% parity (3.412 BTU/Wh)
       - vs. Standard Gas Furnace (80% AFUE):  125.0% on-site eff. (vs. 2.730 BTU/Wh-eq)
       - vs. High-Eff Condensing Gas (96%):    104.2% on-site eff. (vs. 3.276 BTU/Wh-eq)
       - vs. Air-Source Heat Pump (COP 3.0):    33.3% heat moved (vs. 10.236 BTU/Wh)
-    Cumulative Heat Delivered: 125.4 kJ (118.8 BTU / 0.0348 kWh)
+    Cumulative Heat Delivered: 3.1 kJ (3.0 BTU / 0.0009 kWh)
+    Cumulative Energy Cost:    $0.000104 (@ $0.11977/kWh)
 ---
+```
+
+When any monitored sensor reaches or exceeds `--max-temp`, `printStatus()` also emits `[THERMAL WARNING]` lines directly above `[Energy Efficiency & Heat Metrics]`:
+
+```text
+  >>> [THERMAL WARNING] Hardware temperature cap exceeded! <<<
+  >>> [WARNING] CPU temperature 91.2°C (196.2°F) exceeded cap (90.0°C (194.0°F))!
 ```
 
 **Metrics Explained**:
@@ -228,6 +264,7 @@ Every 5 seconds during execution, Busywork samples system utilization, temperatu
 - **GPU Heat/Watt**: Compute density per Watt of GPU power (`SMs/W` for CUDA, `duty/W` for AMD Vulkan) with normalized score.
 - **Thermodynamic Heat-per-Watt**: Space-heater resistive heating coefficient ($1.000\text{ W}_{\text{heat}}/\text{W}_{\text{elec}} = 3.412\text{ BTU/Wh}$) and composite overall heating score reflecting goal fulfillment.
 - **Cumulative Heat Delivered**: Total thermal energy produced since startup in kilojoules (kJ), British Thermal Units (BTU), and kilowatt-hours (kWh).
+- **Cumulative Energy Cost**: Total dollar cost of energy consumed since startup ($E_{\text{kWh}} \times \text{Cost}_{\text{kWh}}$) formatted with micro-dollar ($10^{-6}$) precision to show real-time increments on every update cycle.
 - **Dual Temperature Display**: Real-time die temperatures in both Celsius (°C) and Fahrenheit (°F) via NVML (NVIDIA) and Linux hwmon (`k10temp`/`coretemp` for CPU, `amdgpu` for AMD).
 - **Thermal Warnings**: Prominent `[THERMAL WARNING]` alerts displayed when any monitored CPU or GPU component temperature equals or exceeds the configured `--max-temp` threshold.
 
@@ -253,6 +290,7 @@ Press Enter to initiate graceful shutdown. All worker threads are joined before 
 2. **GPU Testing**: Run `--gpugoal 0.8 --gputhreads 2`, monitor with `nvidia-smi -l 1` or `nvtop`
 3. **Dynamic Adjustment**: Start with low goal, observe thread activation in status output
 4. **AMD Vulkan Testing**: Run normally, confirm each detected AMD Vulkan worker is listed at startup, then use `--no-amd-gpu` to verify the opt-out path
+5. **Electricity Cost Testing**: Run `./busywork --kwh 0.11977`, confirm `Electricity Cost: $0.11977 / kWh` appears in startup configuration and `Cumulative Energy Cost` increments every 5 seconds in `printStatus()`
 
 ### No Automated Tests
 The project currently lacks unit/integration tests. Testing is performed via:
@@ -311,49 +349,53 @@ The project currently lacks unit/integration tests. Testing is performed via:
 
 | Class/Function | File | Line | Description |
 |----------------|------|------|-------------|
-| `CpuMonitor` (class) | src/main.cpp | 24 | Monitors system-wide CPU utilization via `/proc/stat`, calculates load as "threads worth" |
-| `CpuMonitor::getCpuLoad` | src/main.cpp | 34 | Reads `/proc/stat`, calculates delta utilization since last call, returns float representing "N threads worth" |
-| `EnergyMetrics` (struct) | src/main.cpp | 65 | Data container for power, temperature, heat-per-watt efficiency scores, and cumulative heating energy |
-| `EnergyMonitor` (class) | src/main.cpp | 95 | Scans hwmon/sysfs/RAPL sensors, queries GPU power & temps, computes efficiency metrics |
-| `BusyWork` (class) | src/main.cpp | 325 | Main orchestrator managing CPU/GPU workers, monitoring loop, and lifecycle |
-| `BusyWork::cpuWork` | src/main.cpp | 355 | CPU worker thread function: performs intensive sin/cos/sqrt operations when active flag is set |
-| `BusyWork::monitor` | src/main.cpp | 374 | Monitoring loop: runs every 5 seconds, samples load & energy metrics, adjusts threads, prints status |
-| `BusyWork::printStatus` | src/main.cpp | 443 | Outputs CPU/GPU load, temperatures, power consumption, and energy efficiency metrics |
-| `BusyWork::gpuWorker` | src/main.cpp | 520 | GPU worker thread function: launches CUDA kernels with duty cycle control based on atomic `gpuDutyCycle` |
-| `BusyWork::getGpuLoad` | src/main.cpp | 550 | Wrapper for `queryGpuLoad()` from GPU module |
-| `BusyWork::BusyWork` | src/main.cpp | 555 | Constructor: initializes goals, queries GPU capabilities, sets defaults (N-1 threads) |
-| `BusyWork::printCapabilities` | src/main.cpp | 600 | Prints system CPU/GPU capabilities, active monitoring, and current configuration to console |
-| `BusyWork::~BusyWork` | src/main.cpp | 670 | Destructor: calls `stop()` to ensure graceful shutdown |
-| `BusyWork::start` | src/main.cpp | 674 | Starts all CPU worker threads, GPU worker threads (if available), and monitor thread |
-| `BusyWork::stop` | src/main.cpp | 715 | Sets running flag to false and joins all worker threads |
-| `BusyWork::waitForSignal` | src/main.cpp | 740 | Blocks on stdin, calls `stop()` when user presses Enter |
-| `printUsage` | src/main.cpp | 750 | Displays command-line help text with available options |
-| `main` | src/main.cpp | 760 | Entry point: parses arguments, instantiates BusyWork, starts workers, waits for shutdown signal |
+| `CpuMonitor` (class) | src/main.cpp | 29 | Monitors system-wide CPU utilization via `/proc/stat`, calculates load as "threads worth" |
+| `CpuMonitor::getCpuLoad` | src/main.cpp | 39 | Reads `/proc/stat`, calculates delta utilization since last call, returns float representing "N threads worth" |
+| `supportsAnsiRedraw` | src/main.cpp | 80 | Checks `isatty(STDOUT_FILENO)` and `TERM` to determine whether ANSI in-place redraw is supported |
+| `getTerminalSize` | src/main.cpp | 92 | Queries live terminal row/column geometry via `ioctl(STDOUT_FILENO, TIOCGWINSZ, ...)` |
+| `appendWrappedLines` | src/main.cpp | 112 | Pre-wraps UTF-8 status lines to `cols - 1` display columns so soft-wraps never desynchronize cursor rewind |
+| `EnergyMetrics` (struct) | src/main.cpp | 183 | Data container for power, temperature, heat-per-watt efficiency scores, cumulative heat, and electricity cost |
+| `EnergyMonitor` (class) | src/main.cpp | 217 | Scans hwmon/sysfs/RAPL sensors, queries GPU power & temps, computes efficiency and cost metrics |
+| `EnergyMonitor::setCostPerKwh` | src/main.cpp | 269 | Configures electricity cost rate per kWh for cumulative energy cost calculations |
+| `EnergyMonitor::calculateMetrics` | src/main.cpp | 344 | Samples sensors, integrates Joules/BTU/kWh, and calculates `totalCost = totalKwh * costPerKwh` |
+| `BusyWork` (class) | src/main.cpp | 451 | Main orchestrator managing CPU/GPU workers, monitoring loop, terminal redraw state, and lifecycle |
+| `BusyWork::cpuWork` | src/main.cpp | 488 | CPU worker thread function: performs intensive sin/cos/sqrt operations when active flag is set |
+| `BusyWork::monitor` | src/main.cpp | 507 | Monitoring loop: runs every 5 seconds, samples load & energy metrics, adjusts threads, prints status |
+| `BusyWork::printStatus` | src/main.cpp | 587 | Renders status & energy metrics (redrawing in place via `TIOCGWINSZ` wrapping + `\033[<N>A`/`\033[K`/`\033[J` or scrolling) |
+| `BusyWork::gpuWorker` | src/main.cpp | 734 | GPU worker thread function: launches CUDA kernels with duty cycle control based on atomic `gpuDutyCycle` |
+| `BusyWork::getGpuLoad` | src/main.cpp | 766 | Wrapper for `queryGpuLoad()` from GPU module |
+| `BusyWork::amdGpuWorker` | src/main.cpp | 772 | AMD Vulkan worker thread function: dispatches SPIR-V compute shader per detected AMD GPU |
+| `BusyWork::BusyWork` | src/main.cpp | 810 | Constructor: initializes goals, temperature cap, electricity rate, redraw mode, and GPU capabilities |
+| `BusyWork::printCapabilities` | src/main.cpp | 859 | Prints system CPU/GPU capabilities, active monitoring, temperature cap, cost rate, and display mode |
+| `BusyWork::~BusyWork` | src/main.cpp | 894 | Destructor: calls `stop()` to ensure graceful shutdown |
+| `BusyWork::start` | src/main.cpp | 898 | Starts all CPU worker threads, CUDA/Vulkan GPU worker threads, and monitor thread |
+| `BusyWork::stop` | src/main.cpp | 939 | Sets running flag to false and joins all worker threads |
+| `BusyWork::waitForSignal` | src/main.cpp | 967 | Prints prompt, blocks on stdin, synchronizes `running = false` under `outputMutex`, and calls `stop()` |
+| `printUsage` | src/main.cpp | 989 | Displays command-line help text with available options (including `-k, --kwh` and `-s, --scroll`) |
+| `main` | src/main.cpp | 1004 | Entry point: parses arguments, validates `--kwh`, instantiates BusyWork, and awaits shutdown |
 | `GpuContext` (struct) | src/gpu_kernel.cu | 26 | Per-worker GPU state: device memory pointer, NVML device handle, initialization flag |
 | `heatKernel` (GPU kernel) | src/gpu_kernel.cu | 33 | CUDA kernel: each thread performs `iterations` floating-point operations (sin, cos, sqrt, FMA) |
 | `initGpu` | src/gpu_kernel.cu | 50 | Allocates device memory, initializes NVML, returns GpuContext or nullptr on failure |
 | `cleanupGpu` | src/gpu_kernel.cu | 71 | Frees device memory, shuts down NVML, deletes GpuContext |
 | `launchGpuKernel` | src/gpu_kernel.cu | 85 | Launches `heatKernel` with specified grid/block dimensions and iteration count, synchronizes device |
-| `queryGpuLoad` | src/gpu_kernel.cu | 120 | Queries current GPU utilization percentage via NVML, converts to "SMs worth" (percentage × SM count) |
+| `queryGpuLoad` | src/gpu_kernel.cu | 121 | Queries current GPU utilization percentage via NVML, converts to "SMs worth" (percentage × SM count) |
 | `queryGpuPowerWatts` | src/gpu_kernel.cu | 137 | Queries live GPU power consumption in Watts via NVML `nvmlDeviceGetPowerUsage` |
-| `queryGpuTemperature` | src/gpu_kernel.cu | 150 | Queries live GPU die temperature in °C via NVML `nvmlDeviceGetTemperature` |
-| `queryGpuCoreCount` | src/gpu_kernel.cu | 167 | Returns number of GPU streaming multiprocessors via NVML or CUDA runtime property query |
+| `queryGpuTemperature` | src/gpu_kernel.cu | 151 | Queries live GPU die temperature in °C via NVML `nvmlDeviceGetTemperature` |
+| `queryGpuCoreCount` | src/gpu_kernel.cu | 168 | Returns number of GPU streaming multiprocessors via NVML or CUDA runtime property query |
 | `GpuContext` (declaration) | src/gpu_worker.h | 6 | Forward declaration for GPU worker state structure |
-| `initGpu` (declaration) | src/gpu_worker.h | 13 | C linkage function to initialize GPU context for worker thread |
-| `cleanupGpu` (declaration) | src/gpu_worker.h | 16 | C linkage function to cleanup GPU resources |
-| `launchGpuKernel` (declaration) | src/gpu_worker.h | 19 | C linkage function to launch compute kernel on GPU |
-| `queryGpuLoad` (declaration) | src/gpu_worker.h | 22 | C linkage function to query current GPU load as SMs worth |
-| `queryGpuCoreCount` (declaration) | src/gpu_worker.h | 25 | C linkage function to query number of GPU multiprocessors |
-| `queryGpuPowerWatts` (declaration) | src/gpu_worker.h | 28 | C linkage function to query live GPU power consumption in Watts |
-| `queryGpuTemperature` (declaration) | src/gpu_worker.h | 31 | C linkage function to query live GPU temperature in °C |
+| `AmdVulkanContext` (struct) | src/amd_vulkan_worker.cpp | 111 | Per-device Vulkan compute state: instance, device, queue, descriptor set, pipeline, command buffer |
+| `enumerateAmdVulkanDevices` | src/amd_vulkan_worker.cpp | 129 | Enumerates Vulkan physical devices and selects AMD GPUs exposing a compute queue |
+| `initAmdVulkan` | src/amd_vulkan_worker.cpp | 162 | Creates Vulkan logical device, storage buffer, SPIR-V pipeline, and command buffer for an AMD GPU |
+| `cleanupAmdVulkan` | src/amd_vulkan_worker.cpp | 348 | Waits for idle device and destroys Vulkan compute resources |
+| `launchAmdVulkanKernel` | src/amd_vulkan_worker.cpp | 371 | Records and submits SPIR-V compute dispatch (`amd_heat.spv`) and waits for queue completion |
 
 ---
 
 **Document Metadata**
-- **Generated**: 2026-01-23
+- **Updated**: 2026-11-27
 - **Source Repository**: `/run/media/michael/FAST_ARCHIVE/Programming/busywork`
-- **Source Files Analyzed**: 3 (main.cpp, gpu_kernel.cu, gpu_worker.h)
-- **Total Lines of Code**: ~536 (including comments/whitespace)
-- **Build System**: Makefile with CUDA auto-detection
+- **Source Files Analyzed**: 6 (`main.cpp`, `gpu_kernel.cu`, `gpu_worker.h`, `amd_vulkan_worker.cpp`, `amd_vulkan_worker.h`, `amd_heat.comp`)
+- **Total Lines of Code**: ~1,746 (including comments/whitespace)
+- **Build System**: Makefile with CUDA and Vulkan auto-detection
 - **Platform**: Linux (CachyOS)
 

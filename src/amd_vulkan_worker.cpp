@@ -31,7 +31,7 @@ VkInstance createInstance() {
     applicationInfo.applicationVersion = VK_MAKE_VERSION( 1, 0, 0 );
     applicationInfo.pEngineName = "busywork";
     applicationInfo.engineVersion = VK_MAKE_VERSION( 1, 0, 0 );
-    applicationInfo.apiVersion = VK_API_VERSION_1_0;
+    applicationInfo.apiVersion = VK_API_VERSION_1_1;
 
     VkInstanceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -45,18 +45,28 @@ VkInstance createInstance() {
     return instance;
 }
 
-int findComputeQueueFamily( VkPhysicalDevice device ) {
+int findComputeQueueFamily( VkPhysicalDevice device, bool* isDedicatedCompute = nullptr ) {
     uint32_t count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties( device, &count, nullptr );
     std::vector<VkQueueFamilyProperties> families( count );
     vkGetPhysicalDeviceQueueFamilyProperties( device, &count, families.data() );
 
+    // Prefer dedicated async compute queue family (COMPUTE without GRAPHICS) so desktop/video rings stay clear.
     for ( uint32_t index = 0; index < count; ++index ) {
-        if ( families[index].queueFlags & VK_QUEUE_COMPUTE_BIT ) {
+        if ( ( families[index].queueFlags & VK_QUEUE_COMPUTE_BIT ) && !( families[index].queueFlags & VK_QUEUE_GRAPHICS_BIT ) ) {
+            if ( isDedicatedCompute ) *isDedicatedCompute = true;
             return static_cast<int>( index );
         }
     }
 
+    for ( uint32_t index = 0; index < count; ++index ) {
+        if ( families[index].queueFlags & VK_QUEUE_COMPUTE_BIT ) {
+            if ( isDedicatedCompute ) *isDedicatedCompute = false;
+            return static_cast<int>( index );
+        }
+    }
+
+    if ( isDedicatedCompute ) *isDedicatedCompute = false;
     return -1;
 }
 
@@ -124,6 +134,9 @@ struct AmdVulkanContext {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    int recordedGridSize = -1;
+    int recordedIterations = -1;
 };
 
 std::vector<AmdVulkanDevice> enumerateAmdVulkanDevices() {
@@ -148,11 +161,13 @@ std::vector<AmdVulkanDevice> enumerateAmdVulkanDevices() {
     for ( uint32_t index = 0; index < count; ++index ) {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties( physicalDevices[index], &properties );
-        if ( properties.vendorID != AMD_VENDOR_ID || findComputeQueueFamily( physicalDevices[index] ) < 0 ) {
+        bool dedicatedCompute = false;
+        if ( properties.vendorID != AMD_VENDOR_ID || findComputeQueueFamily( physicalDevices[index], &dedicatedCompute ) < 0 ) {
             continue;
         }
 
-        devices.push_back( { index, properties.deviceName } );
+        bool isIntegrated = ( properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU );
+        devices.push_back( { index, properties.deviceName, isIntegrated, dedicatedCompute } );
     }
 
     vkDestroyInstance( instance, nullptr );
@@ -190,8 +205,10 @@ AmdVulkanContext* initAmdVulkan( uint32_t physicalDeviceIndex ) {
         return nullptr;
     }
 
+    // Use standard global priority on the dedicated async compute ring so normal desktop/renderD128
+    // contexts do not starve MEC compute waves, while keeping in-process priority at 0.0f.
     context->queueFamilyIndex = static_cast<uint32_t>( queueFamily );
-    float priority = 1.0f;
+    float priority = 0.0f;
     VkDeviceQueueCreateInfo queueInfo{};
     queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     queueInfo.queueFamilyIndex = context->queueFamilyIndex;
@@ -202,6 +219,7 @@ AmdVulkanContext* initAmdVulkan( uint32_t physicalDeviceIndex ) {
     deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     deviceInfo.queueCreateInfoCount = 1;
     deviceInfo.pQueueCreateInfos = &queueInfo;
+
     if ( !checkVulkan( vkCreateDevice( context->physicalDevice, &deviceInfo, nullptr, &context->device ), "logical-device creation" ) ) {
         cleanupAmdVulkan( context );
         return nullptr;
@@ -342,6 +360,13 @@ AmdVulkanContext* initAmdVulkan( uint32_t physicalDeviceIndex ) {
         return nullptr;
     }
 
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if ( !checkVulkan( vkCreateFence( context->device, &fenceInfo, nullptr, &context->fence ), "fence creation" ) ) {
+        cleanupAmdVulkan( context );
+        return nullptr;
+    }
+
     return context;
 }
 
@@ -352,6 +377,7 @@ void cleanupAmdVulkan( AmdVulkanContext* context ) {
 
     if ( context->device != VK_NULL_HANDLE ) {
         vkDeviceWaitIdle( context->device );
+        if ( context->fence != VK_NULL_HANDLE ) vkDestroyFence( context->device, context->fence, nullptr );
         if ( context->commandPool != VK_NULL_HANDLE ) vkDestroyCommandPool( context->device, context->commandPool, nullptr );
         if ( context->pipeline != VK_NULL_HANDLE ) vkDestroyPipeline( context->device, context->pipeline, nullptr );
         if ( context->pipelineLayout != VK_NULL_HANDLE ) vkDestroyPipelineLayout( context->device, context->pipelineLayout, nullptr );
@@ -373,25 +399,35 @@ bool launchAmdVulkanKernel( AmdVulkanContext* context, int gridSize, int blockSi
         return false;
     }
 
-    if ( !checkVulkan( vkResetCommandBuffer( context->commandBuffer, 0 ), "command-buffer reset" ) ) {
-        return false;
+    if ( context->recordedGridSize != gridSize || context->recordedIterations != iterations ) {
+        if ( !checkVulkan( vkResetCommandBuffer( context->commandBuffer, 0 ), "command-buffer reset" ) ) {
+            return false;
+        }
+
+        VkCommandBufferBeginInfo beginInfo{};
+        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+        if ( !checkVulkan( vkBeginCommandBuffer( context->commandBuffer, &beginInfo ), "command-buffer begin" ) ) {
+            return false;
+        }
+
+        vkCmdBindPipeline( context->commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, context->pipeline );
+        vkCmdBindDescriptorSets( context->commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, context->pipelineLayout,
+                                 0, 1, &context->descriptorSet, 0, nullptr );
+        uint32_t iterationCount = static_cast<uint32_t>( iterations );
+        vkCmdPushConstants( context->commandBuffer, context->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                            0, sizeof( iterationCount ), &iterationCount );
+        vkCmdDispatch( context->commandBuffer, static_cast<uint32_t>( gridSize ), 1, 1 );
+
+        if ( !checkVulkan( vkEndCommandBuffer( context->commandBuffer ), "command-buffer end" ) ) {
+            return false;
+        }
+
+        context->recordedGridSize = gridSize;
+        context->recordedIterations = iterations;
     }
 
-    VkCommandBufferBeginInfo beginInfo{};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    if ( !checkVulkan( vkBeginCommandBuffer( context->commandBuffer, &beginInfo ), "command-buffer begin" ) ) {
-        return false;
-    }
-
-    vkCmdBindPipeline( context->commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, context->pipeline );
-    vkCmdBindDescriptorSets( context->commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, context->pipelineLayout,
-                             0, 1, &context->descriptorSet, 0, nullptr );
-    uint32_t iterationCount = static_cast<uint32_t>( iterations );
-    vkCmdPushConstants( context->commandBuffer, context->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-                        0, sizeof( iterationCount ), &iterationCount );
-    vkCmdDispatch( context->commandBuffer, static_cast<uint32_t>( gridSize ), 1, 1 );
-
-    if ( !checkVulkan( vkEndCommandBuffer( context->commandBuffer ), "command-buffer end" ) ) {
+    if ( !checkVulkan( vkResetFences( context->device, 1, &context->fence ), "fence reset" ) ) {
         return false;
     }
 
@@ -399,6 +435,6 @@ bool launchAmdVulkanKernel( AmdVulkanContext* context, int gridSize, int blockSi
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &context->commandBuffer;
-    return checkVulkan( vkQueueSubmit( context->queue, 1, &submitInfo, VK_NULL_HANDLE ), "compute submission" ) &&
-           checkVulkan( vkQueueWaitIdle( context->queue ), "compute completion" );
+    return checkVulkan( vkQueueSubmit( context->queue, 1, &submitInfo, context->fence ), "compute submission" ) &&
+           checkVulkan( vkWaitForFences( context->device, 1, &context->fence, VK_TRUE, UINT64_MAX ), "compute fence wait" );
 }
