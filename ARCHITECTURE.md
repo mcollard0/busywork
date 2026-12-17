@@ -14,9 +14,9 @@
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-c`, `--cpugoal N` | `0.95 * cpucount` (`95%`) | Target CPU load in "threads worth" (load-average style) |
-| `-g`, `--gpugoal N` | `0.90 * smcount` (`90%`) | Target NVIDIA CUDA GPU load in SMs/cores worth |
-| `-A`, `--amdgoal N` | `90.0` (`90%`) | Target AMD Vulkan GPU load in `%` (or `0.0–1.0` fraction) |
+| `-c`, `--cpugoal N\|N%` | `0.95 * cpucount` (`95%`) | Target CPU load as raw threads or a percentage of detected CPU threads; values above `100%` overcommit workers |
+| `-g`, `--gpugoal N\|N%` | `0.90 * smcount` (`90%`) | Target NVIDIA CUDA GPU load as raw SMs or a percentage of detected SM capacity |
+| `-A`, `--amdgoal N\|N%` | `90.0` (`90%`) | Target AMD Vulkan GPU load as `%`, `N%`, or a `0.0–1.0` fraction |
 | `-t`, `--gputhreads N` | `1` | Number of host threads launching CUDA kernels |
 | `-a`, `--no-amd-gpu` | *(enabled)* | Disable automatic AMD Vulkan compute workers |
 | `-m`, `--max-temp N`, `--tempcap N` | `90.0` | Hardware temperature warning threshold in °C (`194.0°F`) |
@@ -45,7 +45,7 @@ flowchart TD
 ```
 
 ### 1. CPU Compute Backend (`BusyWork::cpuWork`, `CpuMonitor`)
-- Spawns `max(1, cpuCount - 1)` worker threads on startup at `nice +10` (`setpriority`), each controlled by an independent `std::atomic<bool>` activation flag so GPU feeder threads and desktop UI/video processes at `nice 0` are never CPU-starved.
+- Spawns at least `max(1, cpuCount - 1)` worker threads on startup at `nice +10` (`setpriority`), each controlled by an independent `std::atomic<bool>` activation flag so GPU feeder threads and desktop UI/video processes at `nice 0` are never CPU-starved. A `--cpugoal` above `100%` creates additional runnable workers for intentional scheduler overcommit, although measured CPU utilization remains capped at available hardware threads.
 - Active threads execute tight floating-point loops (`std::sin`, `std::cos`, `std::sqrt`) written to a `volatile double` sink to prevent dead-code elimination; inactive threads sleep in 10 ms intervals.
 - `CpuMonitor` reads `/proc/stat` jiffies (`user + nice + system + irq + softirq + steal` vs. `idle + iowait`) and scales system-wide utilization to `[0.0, cpuCount]` threads worth of load.
 
@@ -68,7 +68,7 @@ flowchart TD
   - **AMD GPU Sensors**: Reads `power1_input` (or `power1_average`) and `temp1_input` from `amdgpu` `hwmon` nodes, falling back to a duty-based estimate when unavailable.
 - **Precision & Energy Cost Integration**:
   - Uses IEEE-754 `double` (53-bit mantissa, ~15.95 decimal digits) for `accumulatedJoules`, `totalKwh`, `costPerKwh`, and `totalCost` (`totalKwh * costPerKwh`) to prevent floating-point rounding stagnation when summing small 5-second increments over long runs.
-  - Formats cumulative dollar cost to **6 decimal places** (`$0.000001` micro-dollar resolution) so every 5-second update visibly reflects energy used without exposing sub-sensor hardware noise.
+  - Formats cumulative dollar cost to **6 decimal places** (`$0.000001` micro-dollar resolution) so every 5-second update visibly reflects energy used without exposing sub-sensor hardware noise. Status lines show overall cost as `totalKwh × costPerKwh` (e.g. `$0.000104 (0.000868 kWh × $0.11977/kWh)`).
 
 ---
 
@@ -134,7 +134,7 @@ Example output captured every 5 seconds with `--kwh 0.11977 --cpugoal 2.0 --gpug
       - vs. High-Eff Condensing Gas (96%):    104.2% on-site eff. (vs. 3.276 BTU/Wh-eq)
       - vs. Air-Source Heat Pump (COP 3.0):    33.3% heat moved (vs. 10.236 BTU/Wh)
     Cumulative Heat Delivered: 3.1 kJ (3.0 BTU / 0.0009 kWh)
-    Cumulative Energy Cost:    $0.000104 (@ $0.11977/kWh)
+    Cumulative Energy Cost:    $0.000104 (0.000868 kWh × $0.11977/kWh)
 ---
 ```
 

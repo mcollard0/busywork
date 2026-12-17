@@ -79,6 +79,30 @@ inline std::string formatTemp( double c ) {
     return oss.str();
 }
 
+struct GoalInput {
+    double value = -1.0;
+    bool isPercent = false;
+};
+
+GoalInput parseGoalInput( const char* optionName, const char* argument, bool allowPercentOvercommit = false ) {
+    const std::string input( argument ? argument : "" );
+    try {
+        std::size_t parsed = 0;
+        const double value = std::stod( input, &parsed );
+        const bool isPercent = parsed + 1 == input.size() && input[parsed] == '%';
+        if ( parsed != input.size() && !isPercent ) {
+            throw std::invalid_argument( "unexpected suffix" );
+        };
+        if ( !std::isfinite( value ) || value < 0.0 || ( isPercent && value > 100.0 && !allowPercentOvercommit ) ) {
+            throw std::out_of_range( "value is outside the supported range" );
+        };
+        return { value, isPercent };
+    } catch ( const std::exception& ) {
+        const std::string range = allowPercentOvercommit ? "a non-negative number or percentage." : "a non-negative number or a percentage from 0% to 100%.";
+        throw std::invalid_argument( std::string( "Invalid value for " ) + optionName + ": " + input + ". Use " + range );
+    };
+}
+
 inline bool supportsAnsiRedraw() {
     if ( !isatty( STDOUT_FILENO ) ) return false;
     const char* term = std::getenv( "TERM" );
@@ -658,7 +682,7 @@ private:
             << ( metrics.cpuPowerEstimated ? " (est.)" : "" ) << "\n";
         
         if ( gpuAvailable ) {
-            oss << "  GPU Load: " << gpuLoad << " / Goal: " << gpuGoal.load()
+            oss << "  GPU Load: " << gpuLoad << " SMs / Goal: " << gpuGoal.load() << " SMs"
                 << " | Duty Cycle: " << std::setprecision(2) << gpuDutyCycle.load();
             if ( metrics.gpuTemp > 0.0 ) {
                 oss << " | Temp: " << formatTemp( metrics.gpuTemp );
@@ -740,7 +764,7 @@ private:
             << " (" << metrics.totalBtu << " BTU / " << std::setprecision(4) << metrics.totalKwh << " kWh)\n";
         if ( costPerKwh > 0.0 ) {
             oss << "    Cumulative Energy Cost:    $" << std::fixed << std::setprecision(6) << metrics.totalCost
-                << " (@ $" << std::setprecision(5) << costPerKwh << "/kWh)\n";
+                << " (" << std::setprecision(6) << metrics.totalKwh << " kWh × $" << std::setprecision(5) << costPerKwh << "/kWh)\n";
         };
         
         oss << "---\n";
@@ -895,7 +919,7 @@ private:
 #endif
 
 public:
-    BusyWork( double cpuGoalThreads, double gpuGoalThreads, int gpuThreads = 1, bool enableAmdGpu = true, double maxTemp = 90.0, double costKwh = 0.0, bool forceScroll = false, double amdGoalInput = -1.0 )
+    BusyWork( GoalInput cpuGoalInput, GoalInput gpuGoalInput, int gpuThreads = 1, bool enableAmdGpu = true, double maxTemp = 90.0, double costKwh = 0.0, bool forceScroll = false, GoalInput amdGoalInput = {} )
         : cpuMonitor( std::thread::hardware_concurrency() ),
           maxTempCap( maxTemp > 0.0 ? maxTemp : 90.0 ),
           costPerKwh( costKwh ),
@@ -904,9 +928,9 @@ public:
         cpuCount = std::thread::hardware_concurrency();
         gpuThreadCount = gpuThreads;
         
-        // CPU goal is "number of threads worth of load" (like load average)
-        if ( cpuGoalThreads > 0 ) {
-            cpuGoal = cpuGoalThreads;
+        // CPU goal is either threads worth of load or a percentage of CPU threads.
+        if ( cpuGoalInput.value >= 0.0 ) {
+            cpuGoal = cpuGoalInput.isPercent ? static_cast<double>( cpuCount ) * cpuGoalInput.value / 100.0 : cpuGoalInput.value;
         } else {
             // Default: 95% of CPU threads
             cpuGoal = static_cast<double>( cpuCount ) * 0.95;
@@ -934,14 +958,17 @@ public:
         ( void )enableAmdGpu;
 #endif
         
-        // GPU goal is "number of SMs worth of load" (default 90% discrete, 85% integrated AMD)
-        if ( gpuGoalThreads > 0 ) {
-            gpuGoal = gpuGoalThreads;
+        // GPU goal is either SMs worth of load or a percentage of detected SM capacity.
+        if ( gpuGoalInput.value >= 0.0 ) {
+            const double resolvedGpuGoal = ( gpuGoalInput.isPercent && gpuAvailable && gpuCoreCount > 0 )
+                ? static_cast<double>( gpuCoreCount ) * gpuGoalInput.value / 100.0
+                : gpuGoalInput.value;
+            gpuGoal = resolvedGpuGoal;
             if ( gpuAvailable && gpuCoreCount > 0 ) {
-                double ratio = std::clamp( gpuGoalThreads / static_cast<double>( gpuCoreCount ), 0.0, 1.0 );
+                double ratio = std::clamp( resolvedGpuGoal / static_cast<double>( gpuCoreCount ), 0.0, 1.0 );
                 gpuDutyCycle = ratio;
 #ifdef ENABLE_VULKAN
-                if ( amdGoalInput < 0.0 ) {
+                if ( amdGoalInput.value < 0.0 ) {
                     amdGoalOverridePercent = ratio * 100.0;
                 };
 #endif
@@ -954,8 +981,10 @@ public:
             gpuDutyCycle = 0.90;
         };
 #ifdef ENABLE_VULKAN
-        if ( amdGoalInput >= 0.0 ) {
-            amdGoalOverridePercent = ( amdGoalInput <= 1.0 && amdGoalInput > 0.0 ) ? ( amdGoalInput * 100.0 ) : std::clamp( amdGoalInput, 0.0, 100.0 );
+        if ( amdGoalInput.value >= 0.0 ) {
+            amdGoalOverridePercent = amdGoalInput.isPercent
+                ? amdGoalInput.value
+                : ( amdGoalInput.value <= 1.0 && amdGoalInput.value > 0.0 ) ? ( amdGoalInput.value * 100.0 ) : std::clamp( amdGoalInput.value, 0.0, 100.0 );
         };
 #else
         ( void )amdGoalInput;
@@ -988,8 +1017,15 @@ public:
         std::cout << "Max Temperature Cap: " << formatTemp( maxTempCap ) << " (warning threshold)" << std::endl;
         
         std::cout << "\n=== Current Configuration ===" << std::endl;
-        std::cout << "CPU Goal: " << cpuGoal.load() << " threads (" << std::fixed << std::setprecision(1) << ( cpuCount > 0 ? ( cpuGoal.load() / cpuCount ) * 100.0 : 0.0 ) << "%)" << std::endl;
-        std::cout << "GPU Goal: " << gpuGoal.load() << " (duty units" << ( gpuAvailable && gpuCoreCount > 0 ? ", " + std::to_string( static_cast<int>( std::round( ( gpuGoal.load() / gpuCoreCount ) * 100.0 ) ) ) + "%" : "" ) << ")" << std::endl;
+        const double cpuGoalPercent = cpuCount > 0 ? ( cpuGoal.load() / cpuCount ) * 100.0 : 0.0;
+        std::cout << "CPU Goal: " << cpuGoal.load() << " threads (" << std::fixed << std::setprecision(1) << cpuGoalPercent << "%)" << std::endl;
+        if ( cpuGoal.load() > cpuCount ) {
+            const int requestedWorkers = static_cast<int>( std::ceil( cpuGoal.load() ) );
+            std::cout << "CPU Overcommit: " << requestedWorkers << " runnable workers; measured CPU load remains capped at " << cpuCount << " threads" << std::endl;
+        };
+        if ( gpuAvailable && gpuCoreCount > 0 ) {
+            std::cout << "GPU Goal: " << gpuGoal.load() << " SMs (" << std::fixed << std::setprecision(1) << ( gpuGoal.load() / gpuCoreCount ) * 100.0 << "%)" << std::endl;
+        };
 #ifdef ENABLE_VULKAN
         if ( amdGpuEnabled && !amdGpuDevices.empty() ) {
             double displayGoal = ( amdGoalOverridePercent >= 0.0 ) ? amdGoalOverridePercent : 90.0;
@@ -1013,8 +1049,11 @@ public:
         std::cout << "\nStarting workload..." << std::endl;
         
         // Start CPU threads - create worker pool, initially activate ~target count
-        int threadsToStart = ( cpuCount > 1 ) ? std::max( cpuCount - 1, std::min( cpuCount, static_cast<int>( std::ceil( cpuGoal.load() ) ) ) ) : 1;
-        int initialActive = std::clamp( static_cast<int>( std::round( cpuGoal.load() ) ), 0, threadsToStart );
+        const int requestedWorkers = std::max( 1, static_cast<int>( std::ceil( cpuGoal.load() ) ) );
+        const int minimumWorkers = ( cpuCount > 1 ) ? cpuCount - 1 : 1;
+        int threadsToStart = std::max( minimumWorkers, requestedWorkers );
+        const int requestedActiveWorkers = cpuGoal.load() > cpuCount ? requestedWorkers : static_cast<int>( std::round( cpuGoal.load() ) );
+        int initialActive = std::clamp( requestedActiveWorkers, 0, threadsToStart );
         for ( int i = 0; i < threadsToStart; ++i ) {
             cpuThreadStates.push_back( std::make_unique<std::atomic<bool>>( i < initialActive ) );
             cpuThreads.emplace_back( &BusyWork::cpuWork, this, i, cpuThreadStates.back().get() );
@@ -1106,9 +1145,9 @@ void printUsage( const char* programName ) {
     std::cout << "Usage: " << programName << " [OPTIONS]" << std::endl;
     std::cout << "\nGenerate CPU and GPU heat through controlled computational workload." << std::endl;
     std::cout << "\nOptions:" << std::endl;
-    std::cout << "  --cpugoal N          CPU load goal in threads (default: 95% of cpucount)" << std::endl;
-    std::cout << "  --gpugoal N          NVIDIA GPU load goal in SMs/cores (default: 90%)" << std::endl;
-    std::cout << "  --amdgoal N          AMD Vulkan GPU load goal in % or 0-1 (default: 90%)" << std::endl;
+    std::cout << "  --cpugoal N|N%       CPU goal as threads or % of CPU threads; values >100% overcommit workers (default: 95%)" << std::endl;
+    std::cout << "  --gpugoal N|N%       NVIDIA goal as SMs or % of SM capacity (default: 90%)" << std::endl;
+    std::cout << "  --amdgoal N|N%       AMD Vulkan goal as %, fraction (0-1), or N% (default: 90%)" << std::endl;
     std::cout << "  --gputhreads N       Number of GPU worker threads (default: 1)" << std::endl;
     std::cout << "  --no-amd-gpu         Disable automatic AMD Vulkan compute workers" << std::endl;
     std::cout << "  -m, --max-temp N     Max temperature cap in °C before warnings (default: 90.0)" << std::endl;
@@ -1119,9 +1158,9 @@ void printUsage( const char* programName ) {
 };
 
 int main( int argc, char* argv[] ) {
-    double cpuGoal = -1.0;  // -1 means use default
-    double gpuGoal = -1.0;  // -1 means use default
-    double amdGoal = -1.0;  // -1 means use default
+    GoalInput cpuGoal;  // -1 means use default
+    GoalInput gpuGoal;  // -1 means use default
+    GoalInput amdGoal;  // -1 means use default
     int gpuThreads = 1;
     bool enableAmdGpu = true;
     double maxTemp = 90.0;
@@ -1147,46 +1186,46 @@ int main( int argc, char* argv[] ) {
     int optionIndex = 0;
     
     while ( ( opt = getopt_long( argc, argv, "hc:g:A:t:m:ak:s", longOptions, &optionIndex ) ) != -1 ) {
-        switch ( opt ) {
-            case 'c':
-                cpuGoal = std::stod( optarg );
-                break;
-            case 'g':
-                gpuGoal = std::stod( optarg );
-                break;
-            case 'A':
-                amdGoal = std::stod( optarg );
-                break;
-            case 't':
-                gpuThreads = std::stoi( optarg );
-                break;
-            case 'a':
-                enableAmdGpu = false;
-                break;
-            case 'm':
-                maxTemp = std::stod( optarg );
-                break;
-            case 'k':
-                try {
+        try {
+            switch ( opt ) {
+                case 'c':
+                    cpuGoal = parseGoalInput( "--cpugoal", optarg, true );
+                    break;
+                case 'g':
+                    gpuGoal = parseGoalInput( "--gpugoal", optarg );
+                    break;
+                case 'A':
+                    amdGoal = parseGoalInput( "--amdgoal", optarg );
+                    break;
+                case 't':
+                    gpuThreads = std::stoi( optarg );
+                    break;
+                case 'a':
+                    enableAmdGpu = false;
+                    break;
+                case 'm':
+                    maxTemp = std::stod( optarg );
+                    break;
+                case 'k':
                     costPerKwh = std::stod( optarg );
                     if ( costPerKwh < 0.0 ) {
                         std::cerr << "Error: Electricity cost per kWh cannot be negative." << std::endl;
                         return 1;
-                    }
-                } catch ( const std::exception& e ) {
-                    std::cerr << "Error: Invalid value for electricity cost per kWh: " << optarg << std::endl;
+                    };
+                    break;
+                case 's':
+                    forceScroll = true;
+                    break;
+                case 'h':
+                    printUsage( argv[0] );
+                    return 0;
+                default:
+                    printUsage( argv[0] );
                     return 1;
-                }
-                break;
-            case 's':
-                forceScroll = true;
-                break;
-            case 'h':
-                printUsage( argv[0] );
-                return 0;
-            default:
-                printUsage( argv[0] );
-                return 1;
+            };
+        } catch ( const std::exception& e ) {
+            std::cerr << "Error: " << e.what() << std::endl;
+            return 1;
         };
     };
     

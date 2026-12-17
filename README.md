@@ -176,7 +176,10 @@ The Makefile implements conditional compilation:
 # Specify CPU goal in "threads worth" (load average style)
 ./busywork --cpugoal 4.0   # Target 4 threads worth of CPU load
 
-# Specify GPU goal (also in SMs worth, but duty cycle controlled)
+# Specify CPU and NVIDIA GPU goals as percentages of detected capacity
+./busywork --cpugoal 80% --gpugoal 80% --amdgoal 80%
+
+# Specify NVIDIA GPU goal in SMs worth (duty cycle controlled)
 ./busywork --gpugoal 1.0
 
 # Multiple GPU worker threads
@@ -196,9 +199,9 @@ The Makefile implements conditional compilation:
 ```
 
 **Parameter Notes**:
-- `--cpugoal`: Load goal measured as "number of threads worth" (float, default 95% of `cpu_count`)
-- `--gpugoal`: NVIDIA GPU load goal in SM-equivalent units (float, default 90% of `sm_count`)
-- `--amdgoal`: AMD Vulkan GPU load goal in `%` or `0.0–1.0` fraction (float, default 90%)
+- `--cpugoal`: Load goal as raw threads (e.g. `4.0`) or a percentage of detected CPU threads (e.g. `80%`; default 95%). Values over `100%` intentionally overcommit CPU worker threads (e.g. `120%` on 32 threads creates 39 runnable workers), while measured CPU utilization remains physically capped at 32 threads.
+- `--gpugoal`: NVIDIA GPU goal as raw SM-equivalent units (e.g. `800`) or a percentage of detected SM capacity (e.g. `80%`; default 90%)
+- `--amdgoal`: AMD Vulkan GPU load goal as a percentage (e.g. `80` or `80%`) or `0.0–1.0` fraction (float, default 90%)
 - `--gputhreads`: Number of host threads launching GPU work (integer, default 1)
 - `--no-amd-gpu`: Disable automatic Vulkan workers for all detected AMD compute-capable GPUs
 - `-m`, `--max-temp`, `--tempcap`: Maximum temperature threshold in °C before thermal warnings are triggered (float, default 90.0)
