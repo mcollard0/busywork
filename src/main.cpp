@@ -18,7 +18,9 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <errno.h>
 
 #ifdef ENABLE_CUDA
 #include "gpu_worker.h"
@@ -77,6 +79,66 @@ inline std::string formatTemp( double c ) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision( 1 ) << c << "°C (" << cToF( c ) << "°F)";
     return oss.str();
+}
+
+// Default electricity rate used when no settings file / --kwh override is present.
+constexpr double DEFAULT_COST_PER_KWH = 0.11977;
+
+inline std::string busyworkSettingsPath() {
+    const char* home = std::getenv( "HOME" );
+    if ( home && home[0] != '\0' ) {
+        return std::string( home ) + "/.config/busywork.json";
+    };
+    return "busywork.json";
+}
+
+// Minimal JSON reader for { "cost_per_kwh": N } without a JSON library.
+inline bool parseCostPerKwhJson( const std::string& text, double& costOut ) {
+    const std::string key = "\"cost_per_kwh\"";
+    const std::size_t keyPos = text.find( key );
+    if ( keyPos == std::string::npos ) return false;
+    const std::size_t colon = text.find( ':', keyPos + key.size() );
+    if ( colon == std::string::npos ) return false;
+    try {
+        std::size_t parsed = 0;
+        const double value = std::stod( text.substr( colon + 1 ), &parsed );
+        if ( !std::isfinite( value ) || value < 0.0 ) return false;
+        costOut = value;
+        return true;
+    } catch ( ... ) {
+        return false;
+    };
+}
+
+inline bool loadCostPerKwhFromSettings( double& costOut ) {
+    // Prefer local ./busywork.json, then ~/.config/busywork.json.
+    const std::string paths[] = { "busywork.json", busyworkSettingsPath() };
+    for ( const std::string& path : paths ) {
+        std::ifstream in( path );
+        if ( !in.is_open() ) continue;
+        std::ostringstream buf;
+        buf << in.rdbuf();
+        if ( parseCostPerKwhJson( buf.str(), costOut ) ) return true;
+    };
+    return false;
+}
+
+inline bool saveCostPerKwhToSettings( double cost ) {
+    const std::string path = busyworkSettingsPath();
+    // Ensure ~/.config exists when writing the default location.
+    if ( path.size() > 14 && path.compare( path.size() - 14, 14, "busywork.json" ) == 0 ) {
+        const std::string dir = path.substr( 0, path.size() - 15 );
+        if ( !dir.empty() ) {
+            if ( ::mkdir( dir.c_str(), 0755 ) != 0 && errno != EEXIST ) {
+                // keep going; open() will report failure if needed
+            };
+        };
+    };
+    std::ofstream out( path, std::ios::trunc );
+    if ( !out.is_open() ) return false;
+    out << std::fixed << std::setprecision( 8 );
+    out << "{\n  \"cost_per_kwh\": " << cost << "\n}\n";
+    return out.good();
 }
 
 struct GoalInput {
@@ -761,11 +823,9 @@ private:
         oss << "      - vs. High-Eff Condensing Gas (96%):    104.2% on-site eff. (vs. 3.276 BTU/Wh-eq)\n";
         oss << "      - vs. Air-Source Heat Pump (COP 3.0):    33.3% heat moved (vs. 10.236 BTU/Wh)\n";
         oss << "    Cumulative Heat Delivered: " << std::setprecision(1) << metrics.totalJoules / 1000.0 << " kJ"
-            << " (" << metrics.totalBtu << " BTU / " << std::setprecision(4) << metrics.totalKwh << " kWh)\n";
-        if ( costPerKwh > 0.0 ) {
-            oss << "    Cumulative Energy Cost:    $" << std::fixed << std::setprecision(6) << metrics.totalCost
-                << " (" << std::setprecision(6) << metrics.totalKwh << " kWh × $" << std::setprecision(5) << costPerKwh << "/kWh)\n";
-        };
+            << " (" << metrics.totalBtu << " BTU / " << std::setprecision(4) << metrics.totalKwh << " kWh)"
+            << " | Cum. Cost: $" << std::fixed << std::setprecision(6) << metrics.totalCost
+            << " (" << std::setprecision(6) << metrics.totalKwh << " kWh × $" << std::setprecision(5) << costPerKwh << "/kWh)\n";
         
         oss << "---\n";
 
@@ -1033,9 +1093,7 @@ public:
         };
 #endif
         std::cout << "GPU Worker Threads: " << gpuThreadCount << std::endl;
-        if ( costPerKwh > 0.0 ) {
-            std::cout << "Electricity Cost: $" << std::fixed << std::setprecision(5) << costPerKwh << " / kWh" << std::endl;
-        };
+        std::cout << "Electricity Cost: $" << std::fixed << std::setprecision(5) << costPerKwh << " / kWh" << std::endl;
         std::cout << "Display Mode: " << ( inPlaceRedraw ? "In-place terminal redraw (--scroll for scrolling output)" : "Scrolling output" ) << std::endl;
         std::cout << "=========================" << std::endl;
     };
@@ -1151,10 +1209,11 @@ void printUsage( const char* programName ) {
     std::cout << "  --gputhreads N       Number of GPU worker threads (default: 1)" << std::endl;
     std::cout << "  --no-amd-gpu         Disable automatic AMD Vulkan compute workers" << std::endl;
     std::cout << "  -m, --max-temp N     Max temperature cap in °C before warnings (default: 90.0)" << std::endl;
-    std::cout << "  -k, --kwh N          Cost of electricity per kWh in dollars (e.g. 0.11977)" << std::endl;
+    std::cout << "  -k, --kwh N          Cost of electricity per kWh in dollars (default: 0.11977; saved to ~/.config/busywork.json)" << std::endl;
     std::cout << "  -s, --scroll         Scroll status updates instead of redrawing in place" << std::endl;
     std::cout << "  -h, --help           Show this help message" << std::endl;
     std::cout << "\nRun without arguments to see system capabilities." << std::endl;
+    std::cout << "Settings: ~/.config/busywork.json (\"cost_per_kwh\"); cwd busywork.json is also read if present." << std::endl;
 };
 
 int main( int argc, char* argv[] ) {
@@ -1164,8 +1223,10 @@ int main( int argc, char* argv[] ) {
     int gpuThreads = 1;
     bool enableAmdGpu = true;
     double maxTemp = 90.0;
-    double costPerKwh = 0.0;
+    double costPerKwh = DEFAULT_COST_PER_KWH;
+    bool costFromCli = false;
     bool forceScroll = false;
+    ( void )loadCostPerKwhFromSettings( costPerKwh );
     
     static struct option longOptions[] = {
         { "cpugoal", required_argument, 0, 'c' },
@@ -1212,6 +1273,7 @@ int main( int argc, char* argv[] ) {
                         std::cerr << "Error: Electricity cost per kWh cannot be negative." << std::endl;
                         return 1;
                     };
+                    costFromCli = true;
                     break;
                 case 's':
                     forceScroll = true;
@@ -1229,6 +1291,12 @@ int main( int argc, char* argv[] ) {
         };
     };
     
+    if ( costFromCli ) {
+        if ( !saveCostPerKwhToSettings( costPerKwh ) ) {
+            std::cerr << "Warning: could not save cost_per_kwh to " << busyworkSettingsPath() << std::endl;
+        };
+    };
+
     BusyWork busy( cpuGoal, gpuGoal, gpuThreads, enableAmdGpu, maxTemp, costPerKwh, forceScroll, amdGoal );
     busy.start();
     busy.waitForSignal();

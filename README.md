@@ -16,7 +16,7 @@ The application serves as a computational heater by:
 - Tracking energy efficiency metrics and displaying "heat per watt" efficiency scores
 - Comparing thermal yield (BTU/Wh) and percentage efficiency across heater types (electric, gas, heat pump)
 - Calculating cumulative heat delivered to the room (in kJ, BTU, and kWh)
-- Calculating and displaying cumulative electricity cost on every update (`--kwh`)
+- Calculating and displaying cumulative electricity cost on every update (default `$0.11977/kWh`; `--kwh` overrides and saves to `~/.config/busywork.json`)
 - Redrawing status updates in place on ANSI-capable terminals (with automatic fallback when redirected and `--scroll` override)
 - Dynamically adjusting workload to match user-specified goals
 - Providing graceful shutdown and comprehensive status reporting
@@ -128,7 +128,7 @@ Continuously samples hardware sensors and tracks power dissipation, temperatures
   - **Thermodynamic Heating Rating**: Formally verifies electrical-to-thermal dissipation rating ($1.000\text{ W}_{\text{heat}}/\text{W}_{\text{elec}} = 3.412\text{ BTU/Wh}$).
   - **Overall Heating Score**: Computes a power-weighted composite efficiency score (0–100) reflecting target heat fulfillment across all active components.
   - **Cumulative Thermal Energy**: Integrates instantaneous thermal power over elapsed time to display total heat delivered in kJ, BTU, and kWh.
-  - **Cumulative Electricity Cost**: Tracks cumulative cost (`totalKwh * costPerKwh`) in IEEE-754 `double` precision (53-bit mantissa) when `--kwh` is provided, formatted to micro-dollar (`$0.000001`) precision on every 5-second update.
+  - **Cumulative Electricity Cost**: Always tracks cumulative cost (`totalKwh * costPerKwh`) in IEEE-754 `double` precision (53-bit mantissa), formatted to micro-dollar (`$0.000001`) precision on every 5-second update. Rate defaults to `0.11977`, loads from `./busywork.json` or `~/.config/busywork.json`, and is saved when `--kwh` is passed.
 
 ### Control Algorithms
 

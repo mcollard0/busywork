@@ -20,7 +20,7 @@
 | `-t`, `--gputhreads N` | `1` | Number of host threads launching CUDA kernels |
 | `-a`, `--no-amd-gpu` | *(enabled)* | Disable automatic AMD Vulkan compute workers |
 | `-m`, `--max-temp N`, `--tempcap N` | `90.0` | Hardware temperature warning threshold in °C (`194.0°F`) |
-| `-k`, `--kwh N`, `--cost-per-kwh N` | `0.0` *(off)* | Electricity cost in dollars per kWh (e.g., `0.11977`) |
+| `-k`, `--kwh N`, `--cost-per-kwh N` | `0.11977` | Electricity cost in dollars per kWh; always shown; CLI value is saved to `~/.config/busywork.json` |
 | `-s`, `--scroll` | *(in-place on TTY)* | Scroll status updates instead of redrawing in place |
 | `-h`, `--help` | — | Print usage information and exit |
 
@@ -68,7 +68,8 @@ flowchart TD
   - **AMD GPU Sensors**: Reads `power1_input` (or `power1_average`) and `temp1_input` from `amdgpu` `hwmon` nodes, falling back to a duty-based estimate when unavailable.
 - **Precision & Energy Cost Integration**:
   - Uses IEEE-754 `double` (53-bit mantissa, ~15.95 decimal digits) for `accumulatedJoules`, `totalKwh`, `costPerKwh`, and `totalCost` (`totalKwh * costPerKwh`) to prevent floating-point rounding stagnation when summing small 5-second increments over long runs.
-  - Formats cumulative dollar cost to **6 decimal places** (`$0.000001` micro-dollar resolution) so every 5-second update visibly reflects energy used without exposing sub-sensor hardware noise. Status lines show overall cost as `totalKwh × costPerKwh` (e.g. `$0.000104 (0.000868 kWh × $0.11977/kWh)`).
+  - Formats cumulative dollar cost to **6 decimal places** (`$0.000001` micro-dollar resolution) so every 5-second update visibly reflects energy used without exposing sub-sensor hardware noise. Overall cost (`totalKwh × costPerKwh`) is always appended on the Cumulative Heat Delivered line.
+  - **Cost rate source order**: `--kwh` CLI (saved) → `./busywork.json` → `~/.config/busywork.json` → built-in default `0.11977`. Settings file shape: `{ "cost_per_kwh": 0.11977 }`.
 
 ---
 
@@ -133,8 +134,7 @@ Example output captured every 5 seconds with `--kwh 0.11977 --cpugoal 2.0 --gpug
       - vs. Standard Gas Furnace (80% AFUE):  125.0% on-site eff. (vs. 2.730 BTU/Wh-eq)
       - vs. High-Eff Condensing Gas (96%):    104.2% on-site eff. (vs. 3.276 BTU/Wh-eq)
       - vs. Air-Source Heat Pump (COP 3.0):    33.3% heat moved (vs. 10.236 BTU/Wh)
-    Cumulative Heat Delivered: 3.1 kJ (3.0 BTU / 0.0009 kWh)
-    Cumulative Energy Cost:    $0.000104 (0.000868 kWh × $0.11977/kWh)
+    Cumulative Heat Delivered: 3.1 kJ (3.0 BTU / 0.0009 kWh) | Cum. Cost: $0.000104 (0.000868 kWh × $0.11977/kWh)
 ---
 ```
 
