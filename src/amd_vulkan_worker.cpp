@@ -1,8 +1,12 @@
 #include "amd_vulkan_worker.h"
 
+#include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <string>
 #include <vector>
+#include <unistd.h>
 
 #include <vulkan/vulkan.h>
 
@@ -13,14 +17,81 @@
 namespace {
 
 constexpr uint32_t AMD_VENDOR_ID = 0x1002;
+constexpr uint32_t INTEL_VENDOR_ID = 0x8086;
+constexpr uint32_t NVIDIA_VENDOR_ID = 0x10de;
 constexpr uint32_t WORK_ITEM_COUNT = 1024 * 256;
+
+VulkanGpuVendor classifyVendor( uint32_t vendorId ) {
+    switch ( vendorId ) {
+        case AMD_VENDOR_ID:
+            return VulkanGpuVendor::AMD;
+        case INTEL_VENDOR_ID:
+            return VulkanGpuVendor::Intel;
+        case NVIDIA_VENDOR_ID:
+            return VulkanGpuVendor::Nvidia;
+        default:
+            return VulkanGpuVendor::Other;
+    }
+}
+
+std::string vendorLabelFor( VulkanGpuVendor vendor ) {
+    switch ( vendor ) {
+        case VulkanGpuVendor::AMD:
+            return "AMD";
+        case VulkanGpuVendor::Intel:
+            return "Intel";
+        case VulkanGpuVendor::Nvidia:
+            return "NVIDIA";
+        default:
+            return "Vulkan";
+    }
+}
+
+bool isHardwareGpuType( VkPhysicalDeviceType deviceType ) {
+    return deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+           deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+           deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
+}
+
+std::string queryDevicePciBdf( VkPhysicalDevice device ) {
+    uint32_t extCount = 0;
+    if ( vkEnumerateDeviceExtensionProperties( device, nullptr, &extCount, nullptr ) != VK_SUCCESS || extCount == 0 ) {
+        return "";
+    }
+    std::vector<VkExtensionProperties> extensions( extCount );
+    if ( vkEnumerateDeviceExtensionProperties( device, nullptr, &extCount, extensions.data() ) != VK_SUCCESS ) {
+        return "";
+    }
+    bool hasPciBusExt = false;
+    for ( const auto& ext : extensions ) {
+        if ( std::strcmp( ext.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME ) == 0 ) {
+            hasPciBusExt = true;
+            break;
+        }
+    }
+    if ( !hasPciBusExt ) {
+        return "";
+    }
+
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pciInfo{};
+    pciInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &pciInfo;
+    vkGetPhysicalDeviceProperties2( device, &props2 );
+
+    char bdf[32];
+    std::snprintf( bdf, sizeof( bdf ), "%04x:%02x:%02x.%x",
+                   pciInfo.pciDomain, pciInfo.pciBus, pciInfo.pciDevice, pciInfo.pciFunction );
+    return std::string( bdf );
+}
 
 bool checkVulkan( VkResult result, const char* operation ) {
     if ( result == VK_SUCCESS ) {
         return true;
     }
 
-    std::cerr << "Vulkan AMD backend failed during " << operation << ": " << result << std::endl;
+    std::cerr << "Vulkan compute backend failed during " << operation << ": " << result << std::endl;
     return false;
 }
 
@@ -84,22 +155,44 @@ uint32_t findMemoryType( VkPhysicalDevice device, uint32_t bits, VkMemoryPropert
 }
 
 VkShaderModule loadShaderModule( VkDevice device ) {
-    std::ifstream file( AMD_VULKAN_SHADER_PATH, std::ios::binary | std::ios::ate );
+    std::vector<std::string> candidatePaths = { AMD_VULKAN_SHADER_PATH };
+    char exeBuf[4096];
+    ssize_t exeLen = ::readlink( "/proc/self/exe", exeBuf, sizeof( exeBuf ) - 1 );
+    if ( exeLen > 0 ) {
+        exeBuf[exeLen] = '\0';
+        std::string exePath( exeBuf );
+        std::size_t slash = exePath.find_last_of( '/' );
+        if ( slash != std::string::npos ) {
+            candidatePaths.push_back( exePath.substr( 0, slash ) + "/build/amd_heat.spv" );
+        }
+    }
+    candidatePaths.push_back( "build/amd_heat.spv" );
+
+    std::ifstream file;
+    std::string loadedPath;
+    for ( const auto& path : candidatePaths ) {
+        file.open( path, std::ios::binary | std::ios::ate );
+        if ( file.is_open() ) {
+            loadedPath = path;
+            break;
+        }
+        file.clear();
+    }
     if ( !file.is_open() ) {
-        std::cerr << "Vulkan AMD backend could not open shader: " << AMD_VULKAN_SHADER_PATH << std::endl;
+        std::cerr << "Vulkan compute backend could not open shader: " << AMD_VULKAN_SHADER_PATH << std::endl;
         return VK_NULL_HANDLE;
     }
 
     std::streamsize size = file.tellg();
     if ( size <= 0 || size % static_cast<std::streamsize>( sizeof( uint32_t ) ) != 0 ) {
-        std::cerr << "Vulkan AMD backend found an invalid SPIR-V shader" << std::endl;
+        std::cerr << "Vulkan compute backend found an invalid SPIR-V shader: " << loadedPath << std::endl;
         return VK_NULL_HANDLE;
     }
 
     std::vector<uint32_t> code( static_cast<size_t>( size ) / sizeof( uint32_t ) );
     file.seekg( 0 );
     if ( !file.read( reinterpret_cast<char*>( code.data() ), size ) ) {
-        std::cerr << "Vulkan AMD backend could not read shader" << std::endl;
+        std::cerr << "Vulkan compute backend could not read shader: " << loadedPath << std::endl;
         return VK_NULL_HANDLE;
     }
 
@@ -139,8 +232,14 @@ struct AmdVulkanContext {
     int recordedIterations = -1;
 };
 
-std::vector<AmdVulkanDevice> enumerateAmdVulkanDevices() {
+std::vector<AmdVulkanDevice> enumerateVulkanComputeDevices( bool enableAmd,
+                                                            bool enableIntel,
+                                                            bool includeNvidiaFallback ) {
     std::vector<AmdVulkanDevice> devices;
+    if ( !enableAmd && !enableIntel && !includeNvidiaFallback ) {
+        return devices;
+    }
+
     VkInstance instance = createInstance();
     if ( instance == VK_NULL_HANDLE ) {
         return devices;
@@ -161,17 +260,44 @@ std::vector<AmdVulkanDevice> enumerateAmdVulkanDevices() {
     for ( uint32_t index = 0; index < count; ++index ) {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties( physicalDevices[index], &properties );
+        if ( !isHardwareGpuType( properties.deviceType ) ) {
+            continue;
+        }
+
+        VulkanGpuVendor vendor = classifyVendor( properties.vendorID );
+        bool vendorAllowed = false;
+        if ( vendor == VulkanGpuVendor::AMD && enableAmd ) vendorAllowed = true;
+        else if ( vendor == VulkanGpuVendor::Intel && enableIntel ) vendorAllowed = true;
+        else if ( vendor == VulkanGpuVendor::Nvidia && includeNvidiaFallback ) vendorAllowed = true;
+        if ( !vendorAllowed ) {
+            continue;
+        }
+
         bool dedicatedCompute = false;
-        if ( properties.vendorID != AMD_VENDOR_ID || findComputeQueueFamily( physicalDevices[index], &dedicatedCompute ) < 0 ) {
+        if ( findComputeQueueFamily( physicalDevices[index], &dedicatedCompute ) < 0 ) {
             continue;
         }
 
         bool isIntegrated = ( properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU );
-        devices.push_back( { index, properties.deviceName, isIntegrated, dedicatedCompute } );
+        std::string pciBdf = queryDevicePciBdf( physicalDevices[index] );
+        devices.push_back( {
+            index,
+            properties.vendorID,
+            vendor,
+            vendorLabelFor( vendor ),
+            properties.deviceName,
+            pciBdf,
+            isIntegrated,
+            dedicatedCompute
+        } );
     }
 
     vkDestroyInstance( instance, nullptr );
     return devices;
+}
+
+std::vector<AmdVulkanDevice> enumerateAmdVulkanDevices() {
+    return enumerateVulkanComputeDevices( true, false, false );
 }
 
 AmdVulkanContext* initAmdVulkan( uint32_t physicalDeviceIndex ) {
@@ -199,8 +325,8 @@ AmdVulkanContext* initAmdVulkan( uint32_t physicalDeviceIndex ) {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties( context->physicalDevice, &properties );
     int queueFamily = findComputeQueueFamily( context->physicalDevice );
-    if ( properties.vendorID != AMD_VENDOR_ID || queueFamily < 0 ) {
-        std::cerr << "Vulkan AMD backend could not find the selected AMD compute device" << std::endl;
+    if ( !isHardwareGpuType( properties.deviceType ) || queueFamily < 0 ) {
+        std::cerr << "Vulkan compute backend could not find a hardware compute queue on device " << physicalDeviceIndex << std::endl;
         cleanupAmdVulkan( context );
         return nullptr;
     }
@@ -243,7 +369,7 @@ AmdVulkanContext* initAmdVulkan( uint32_t physicalDeviceIndex ) {
         memoryType = findMemoryType( context->physicalDevice, memoryRequirements.memoryTypeBits, 0 );
     }
     if ( memoryType == UINT32_MAX ) {
-        std::cerr << "Vulkan AMD backend could not allocate storage-buffer memory" << std::endl;
+        std::cerr << "Vulkan compute backend could not allocate storage-buffer memory" << std::endl;
         cleanupAmdVulkan( context );
         return nullptr;
     }

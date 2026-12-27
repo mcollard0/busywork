@@ -16,9 +16,13 @@
 |--------|---------|-------------|
 | `-c`, `--cpugoal N\|N%` | `0.95 * cpucount` (`95%`) | Target CPU load as raw threads or a percentage of detected CPU threads; values above `100%` overcommit workers |
 | `-g`, `--gpugoal N\|N%` | `0.90 * smcount` (`90%`) | Target NVIDIA CUDA GPU load as raw SMs or a percentage of detected SM capacity |
+| `-I`, `--intelgoal N\|N%` | `90.0` (`90%`) | Target Intel Vulkan GPU load as `%`, `N%`, or a `0.0–1.0` fraction |
 | `-A`, `--amdgoal N\|N%` | `90.0` (`90%`) | Target AMD Vulkan GPU load as `%`, `N%`, or a `0.0–1.0` fraction |
+| `-V`, `--vkgoal N\|N%` | `90.0` (`90%`) | Target load for all Vulkan compute GPUs (Intel & AMD) |
 | `-t`, `--gputhreads N` | `1` | Number of host threads launching CUDA kernels |
+| `-i`, `--no-intel-gpu` | *(enabled)* | Disable automatic Intel Vulkan compute workers |
 | `-a`, `--no-amd-gpu` | *(enabled)* | Disable automatic AMD Vulkan compute workers |
+| `--no-vulkan-gpu` | *(enabled)* | Disable all automatic Vulkan compute workers |
 | `-m`, `--max-temp N`, `--tempcap N` | `90.0` | Hardware temperature warning threshold in °C (`194.0°F`) |
 | `-k`, `--kwh N`, `--cost-per-kwh N` | `0.11977` | Electricity cost in dollars per kWh; always shown; CLI value is saved to `~/.config/busywork.json` |
 | `-s`, `--scroll` | *(in-place on TTY)* | Scroll status updates instead of redrawing in place |
@@ -32,11 +36,11 @@
 flowchart TD
     Main["main() & BusyWork Orchestrator<br/>(src/main.cpp)"] --> CPUWorkers["CPU Worker Pool<br/>(N-1 std::thread workers)"]
     Main --> CUDAWorkers["NVIDIA CUDA Worker Pool<br/>(src/gpu_kernel.cu)"]
-    Main --> VulkanWorkers["AMD Vulkan Worker Pool<br/>(src/amd_vulkan_worker.cpp)"]
+    Main --> VulkanWorkers["Intel & AMD Vulkan Worker Pool<br/>(src/amd_vulkan_worker.cpp)"]
     Main --> Monitor["Monitor & Telemetry Thread<br/>(5-second feedback loop)"]
 
     Monitor --> CpuMon["CpuMonitor<br/>(/proc/stat delta utilization)"]
-    Monitor --> EnergyMon["EnergyMonitor<br/>(RAPL, hwmon, NVML)"]
+    Monitor --> EnergyMon["EnergyMonitor<br/>(RAPL, hwmon, DRM fdinfo, NVML)"]
     EnergyMon --> Metrics["EnergyMetrics<br/>(Watts, °C/°F, BTU/h, kWh, Cost)"]
     Metrics --> PrintStatus["BusyWork::printStatus()<br/>(Real-time console report)"]
     Monitor --> Adjust["Workload Controller<br/>(CPU thread flags & GPU duty cycle)"]
@@ -54,18 +58,18 @@ flowchart TD
   - Targets NVIDIA GPU `0` at **90%** default utilization using short frame-friendly CUDA slices (`heatKernel<<<1024, 256>>>` over `25,000` iterations) and NVML telemetry.
   - Queries GPU utilization (`nvmlDeviceGetUtilizationRates`), power usage in milliwatts (`nvmlDeviceGetPowerUsage`), and die temperature (`nvmlDeviceGetTemperature`).
   - Modulates intensity via `std::atomic<double> gpuDutyCycle` (initialized to `0.90`), sleeping `workUs * (1.0 - duty) / duty` between dispatches so desktop compositing and video processing remain responsive.
-- **AMD Vulkan (`src/amd_vulkan_worker.cpp`, `src/amd_vulkan_worker.h`, `src/amd_heat.comp`)**:
-  - Automatically enumerates all Vulkan physical devices matching AMD vendor ID (`0x1002`) with a compute queue (`VK_QUEUE_COMPUTE_BIT`) and starts one worker thread per detected device, independent of device ordering.
-  - Prefers a dedicated async compute queue family (`COMPUTE` without `GRAPHICS`, queue priority `0.0f`) with a pre-recorded reusable command buffer and `VkFence` synchronization so graphics compositing and VCN video rings remain clear without starving MEC compute waves.
-  - `--no-amd-gpu` disables all automatic AMD Vulkan workers; `--amdgoal` overrides the **90%** default target.
-  - Compiles `src/amd_heat.comp` via `glslc` into `build/amd_heat.spv` and dispatches `32 × 256 × 4,500` slices with an oversleep-compensated duty accumulator (`idleDebtUs`) and closed-loop **90%** utilization control via `amdgpu` sysfs `device/gpu_busy_percent` (averaged over fifty 100 ms samples per 5-second cycle).
-  - Isolates device initialization and dispatch failures: failure to initialize or run one AMD Vulkan device does not prevent CPU, CUDA, or other AMD Vulkan workers from running.
+- **Intel & AMD Vulkan Compute (`src/amd_vulkan_worker.cpp`, `src/amd_vulkan_worker.h`, `src/amd_heat.comp`)**:
+  - Automatically enumerates all hardware Vulkan physical devices matching Intel (`0x8086`) and AMD (`0x1002`) vendor IDs with a compute queue (`VK_QUEUE_COMPUTE_BIT`)—plus NVIDIA fallback if built or run without CUDA—and starts one worker thread per detected device, independent of device ordering. Queries `VK_EXT_pci_bus_info` to bind each Vulkan physical device to its exact Linux `/sys/class/drm/cardN` node and PCI slot.
+  - Prefers a dedicated async compute queue family (`COMPUTE` without `GRAPHICS`, queue priority `0.0f`) with a pre-recorded reusable command buffer and `VkFence` synchronization so graphics compositing and video rings remain clear.
+  - `--no-intel-gpu`, `--no-amd-gpu`, or `--no-vulkan-gpu` disable automatic Vulkan workers per vendor or globally; `--intelgoal`, `--amdgoal`, and `--vkgoal` override the **90%** default target.
+  - Compiles `src/amd_heat.comp` via `glslc` into `build/amd_heat.spv` and dispatches short frame-friendly slices (`64 × 256 × 13,500` on Intel GPUs; `32 × 256 × 4,500` on AMD GPUs) with an oversleep-compensated duty accumulator (`idleDebtUs`) and closed-loop **90%** utilization control via Linux DRM `fdinfo` (`drm-engine-render` / `drm-engine-compute` nanosecond counters and `xe` cycle counters, with `rc6_residency_ms` fallback) on Intel `i915`/`xe` GPUs and `device/gpu_busy_percent` (averaged over fifty 100 ms samples per 5-second cycle) on `amdgpu`.
+  - Isolates device initialization and dispatch failures: failure to initialize or run one Vulkan device does not prevent CPU, CUDA, or other Vulkan workers from running.
 
 ### 3. Sensor, Thermal & Cost Telemetry (`EnergyMonitor`, `EnergyMetrics`)
 - **Sensor Discovery**:
   - **CPU Temperature**: Discovers `/sys/class/hwmon/hwmon*/temp1_input` for `k10temp`, `coretemp`, `zenpower`, or `cpu_thermal`.
   - **CPU Power**: Reads cumulative microjoules from `/sys/class/powercap/intel-rapl:0/energy_uj` when readable; falls back to an estimated linear TDP model (`25.0 W` idle up to `max(65.0, cpuCount * 4.5) W` full load, marked `(est.)`).
-  - **AMD GPU Sensors**: Reads `power1_input` (or `power1_average`) and `temp1_input` from `amdgpu` `hwmon` nodes, falling back to a duty-based estimate when unavailable.
+  - **Intel & AMD GPU Sensors**: Binds each Vulkan GPU by PCI BDF to `/sys/class/drm/cardN`. Reads `power1_input`, `power1_average`, or `energy1_input` delta and `temp1_input`/`temp2_input` from `cardN/device/hwmon/hwmon*` (covering `amdgpu` and discrete Intel Arc GPUs). For integrated Intel GPUs (`i915`/`xe`), reads `intel-rapl` `uncore` energy when readable (switching CPU RAPL to `core` to avoid double-counting package power), or estimates GT power from live `rps_act_freq_mhz` / `rps_RP0_freq_mhz` and measured engine utilization (`(est.)`) alongside shared package die temperature.
 - **Precision & Energy Cost Integration**:
   - Uses IEEE-754 `double` (53-bit mantissa, ~15.95 decimal digits) for `accumulatedJoules`, `totalKwh`, `costPerKwh`, and `totalCost` (`totalKwh * costPerKwh`) to prevent floating-point rounding stagnation when summing small 5-second increments over long runs.
   - Formats cumulative dollar cost to **6 decimal places** (`$0.000001` micro-dollar resolution) so every 5-second update visibly reflects energy used without exposing sub-sensor hardware noise. Overall cost (`totalKwh × costPerKwh`) is always appended on the Cumulative Heat Delivered line.
@@ -151,5 +155,5 @@ When any monitored CPU, NVIDIA GPU, or AMD GPU sensor meets or exceeds `maxTempC
 
 - `src/main.cpp`: CLI parsing (`getopt_long`), `CpuMonitor`, `EnergyMetrics`, `EnergyMonitor`, and `BusyWork` orchestrator.
 - `src/gpu_worker.h` / `src/gpu_kernel.cu`: Optional NVIDIA CUDA compute kernel and NVML queries (`-DENABLE_CUDA`).
-- `src/amd_vulkan_worker.h` / `src/amd_vulkan_worker.cpp` / `src/amd_heat.comp`: Optional AMD Vulkan compute pipeline and GLSL compute shader (`-DENABLE_VULKAN`, compiled with `glslc` to `build/amd_heat.spv`).
-- `Makefile`: Auto-detects CUDA (`/usr/local/cuda` or `CUDA_PATH`) and Vulkan (`pkg-config --exists vulkan` + `glslc`) to build a single `busywork` binary.
+- `src/amd_vulkan_worker.h` / `src/amd_vulkan_worker.cpp` / `src/amd_heat.comp`: Optional Intel & AMD Vulkan compute pipeline and GLSL compute shader (`-DENABLE_VULKAN`, compiled with `glslc` to `build/amd_heat.spv`).
+- `Makefile`: Auto-detects CUDA (`/usr/local/cuda`, `/opt/cuda`, or `CUDA_PATH`) and Vulkan (`pkg-config --exists vulkan` + `glslc`) to build a single `busywork` binary.

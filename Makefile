@@ -9,16 +9,17 @@ BUILD_DIR = build
 BACKUP_DIR = backup
 LOGS_DIR = logs
 
-# Detect CUDA installation
-CUDA_PATH ?= /usr/local/cuda
-CUDA_AVAILABLE := $(shell [ -d $(CUDA_PATH) ] && echo yes)
+# Detect CUDA installation (/usr/local/cuda or Arch/CachyOS /opt/cuda)
+CUDA_PATH ?= $(shell if [ -d /usr/local/cuda ]; then echo /usr/local/cuda; elif [ -d /opt/cuda ]; then echo /opt/cuda; else echo /usr/local/cuda; fi)
+CUDA_AVAILABLE := $(shell [ -x "$(CUDA_PATH)/bin/nvcc" ] && echo yes)
 VULKAN_AVAILABLE := $(shell pkg-config --exists vulkan && command -v glslc >/dev/null 2>&1 && echo yes)
 
 ifeq ($(CUDA_AVAILABLE),yes)
+    NVCC := $(CUDA_PATH)/bin/nvcc
     CXXFLAGS += -DENABLE_CUDA -I$(CUDA_PATH)/include
-    LDFLAGS = -L$(CUDA_PATH)/lib64 -lcudart -lnvidia-ml -lpthread -lm
+    LDFLAGS = -L$(CUDA_PATH)/lib64 -Wl,-rpath,$(CUDA_PATH)/lib64 -lcudart -lnvidia-ml -lpthread -lm
     GPU_OBJECTS = $(BUILD_DIR)/gpu_kernel.o
-    BUILD_MSG = "Built with CUDA support"
+    BUILD_MSG = "Built with CUDA support ($(CUDA_PATH))"
 else
     LDFLAGS = -lpthread -lm
     GPU_OBJECTS =

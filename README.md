@@ -9,7 +9,7 @@
 The application serves as a computational heater by:
 - Generating intensive floating-point operations on CPU threads
 - Launching CUDA kernels on NVIDIA GPUs (when available)
-- Launching Vulkan compute shaders on AMD GPUs (when available)
+- Launching Vulkan compute shaders on Intel and AMD GPUs (when available)
 - Monitoring system resource utilization, power consumption, and temperatures in real-time
 - Displaying temperatures in both Celsius (°C) and Fahrenheit (°F) for clarity
 - Emitting thermal warnings when hardware temperatures exceed a configurable maximum cap (`--max-temp`)
@@ -42,7 +42,7 @@ The application follows a multi-threaded producer-consumer pattern with monitori
 2. **Monitor Thread**: Periodically samples system load and adjusts worker activity
 3. **CPU Worker Threads**: Execute intensive mathematical computations (N-1 cores by default)
 4. **GPU Worker Threads**: Launch CUDA kernels with duty cycle control (configurable count)
-5. **AMD Vulkan Workers**: Automatically launch one compute worker for every detected AMD Vulkan device with a compute queue
+5. **Intel & AMD Vulkan Workers**: Automatically launch one compute worker for every detected Intel or AMD Vulkan device with a compute queue
 
 ### Hardware Detection & Worker Routine Pipeline
 
@@ -158,10 +158,10 @@ AMD Vulkan workers are automatic when eligible devices are found (default target
 ## Build System
 
 The Makefile implements conditional compilation:
-- **CUDA Detection**: Checks for `/usr/local/cuda` directory
+- **CUDA Detection**: Auto-detects `/usr/local/cuda` or `/opt/cuda` (or `CUDA_PATH`)
 - **CPU-Only Build**: Always produces `busywork` executable
 - **CUDA Build**: Conditionally includes GPU kernel compilation if CUDA toolkit present
-- **Vulkan Build**: Conditionally includes AMD compute workers and SPIR-V shader compilation when Vulkan and `glslc` are available
+- **Vulkan Build**: Conditionally includes Intel & AMD compute workers and SPIR-V shader compilation when Vulkan and `glslc` are available
 - **Flags**: `-O3` optimization, `-std=c++17` for main, `-std=c++14` for CUDA
 - **Libraries**: pthread, math (always); cudart and nvidia-ml (when CUDA enabled); Vulkan loader (when Vulkan enabled)
 
@@ -201,9 +201,13 @@ The Makefile implements conditional compilation:
 **Parameter Notes**:
 - `--cpugoal`: Load goal as raw threads (e.g. `4.0`) or a percentage of detected CPU threads (e.g. `80%`; default 95%). Values over `100%` intentionally overcommit CPU worker threads (e.g. `120%` on 32 threads creates 39 runnable workers), while measured CPU utilization remains physically capped at 32 threads.
 - `--gpugoal`: NVIDIA GPU goal as raw SM-equivalent units (e.g. `800`) or a percentage of detected SM capacity (e.g. `80%`; default 90%)
+- `--intelgoal`: Intel Vulkan GPU load goal as a percentage (e.g. `80` or `80%`) or `0.0–1.0` fraction (float, default 90%)
 - `--amdgoal`: AMD Vulkan GPU load goal as a percentage (e.g. `80` or `80%`) or `0.0–1.0` fraction (float, default 90%)
+- `--vkgoal`: Vulkan compute GPU load goal across all detected Intel and AMD Vulkan GPUs (default 90%)
 - `--gputhreads`: Number of host threads launching GPU work (integer, default 1)
-- `--no-amd-gpu`: Disable automatic Vulkan workers for all detected AMD compute-capable GPUs
+- `--no-intel-gpu`: Disable automatic Vulkan workers for detected Intel compute-capable GPUs
+- `--no-amd-gpu`: Disable automatic Vulkan workers for detected AMD compute-capable GPUs
+- `--no-vulkan-gpu`: Disable all automatic Vulkan compute workers
 - `-m`, `--max-temp`, `--tempcap`: Maximum temperature threshold in °C before thermal warnings are triggered (float, default 90.0)
 - `-k`, `--kwh`, `--cost-per-kwh`: Electricity cost per kWh in dollars (float, e.g. `0.11977`) to calculate and display cumulative energy cost on every update
 - `-s`, `--scroll`: Force scrolling status output instead of redrawing the `[Status]` block in place on interactive terminals

@@ -13,8 +13,11 @@
 #include <utility>
 #include <string>
 #include <mutex>
+#include <unordered_map>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
+#include <dirent.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
@@ -277,6 +280,7 @@ struct EnergyMetrics {
     double gpuTemp = 0.0;
     
     std::vector<double> amdGpuPowers;
+    std::vector<bool> amdGpuPowersEstimated;
     std::vector<double> amdGpuTemps;
     
     double totalPowerWatts = 0.0;
@@ -303,10 +307,50 @@ struct EnergyMetrics {
 };
 
 class EnergyMonitor {
+public:
+    struct VulkanDeviceSpec {
+        std::string vendorName;
+        std::string pciBdf;
+        bool isIntegrated = false;
+        bool isIntel = false;
+        bool isAmd = false;
+    };
+
 private:
+    struct VulkanDeviceSensors {
+        VulkanDeviceSpec spec;
+        std::string drmCardName;
+        std::string drmCardPath;
+        std::string hwmonPath;
+        std::string busyPercentPath;
+        std::string actFreqPath;
+        std::string maxFreqPath;
+        std::string idleResidencyPath;
+        std::string raplEnergyPath;
+
+        // State for cumulative hardware counters
+        long long prevHwmonEnergyUj = -1;
+        std::chrono::steady_clock::time_point prevHwmonEnergyTime;
+
+        long long prevRaplUj = -1;
+        std::chrono::steady_clock::time_point prevRaplSampleTime;
+
+        bool fdinfoPrimed = false;
+        std::chrono::steady_clock::time_point prevFdinfoTime;
+        std::unordered_map<unsigned long long, unsigned long long> prevClientEngineNs;
+        std::unordered_map<unsigned long long, std::pair<unsigned long long, unsigned long long>> prevClientXeCycles;
+
+        long long prevIdleResidencyMs = -1;
+        std::chrono::steady_clock::time_point prevIdleResidencyTime;
+    };
+
     std::string cpuTempHwmonPath;
+    std::string cpuPackageRaplPath;
+    std::string cpuCoreRaplPath;
+    std::string intelUncoreRaplPath;
     std::string cpuRaplPath;
     std::vector<std::string> amdHwmonPaths;
+    std::vector<VulkanDeviceSensors> vulkanSensors;
     
     long long prevRaplEnergyUj = -1;
     std::chrono::steady_clock::time_point prevRaplTime;
@@ -316,23 +360,66 @@ private:
     bool hasPrevSampleTime = false;
     double costPerKwh = 0.0;
     
+    static std::string trimString( const std::string& s ) {
+        std::size_t start = s.find_first_not_of( " \t\r\n" );
+        if ( start == std::string::npos ) return "";
+        std::size_t end = s.find_last_not_of( " \t\r\n" );
+        return s.substr( start, end - start + 1 );
+    }
+
+    static bool equalsIgnoreCase( const std::string& a, const std::string& b ) {
+        if ( a.size() != b.size() ) return false;
+        for ( std::size_t i = 0; i < a.size(); ++i ) {
+            if ( std::tolower( static_cast<unsigned char>( a[i] ) ) !=
+                 std::tolower( static_cast<unsigned char>( b[i] ) ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     std::string readFileFirstLine( const std::string& path ) {
         std::ifstream file( path );
         if ( !file.is_open() ) return "";
         std::string line;
         std::getline( file, line );
-        return line;
+        return trimString( line );
+    }
+
+    bool fileReadableNonEmpty( const std::string& path ) {
+        return !readFileFirstLine( path ).empty();
+    }
+
+    std::string firstExistingFile( const std::vector<std::string>& candidates ) {
+        for ( const auto& path : candidates ) {
+            if ( fileReadableNonEmpty( path ) ) return path;
+        }
+        return "";
+    }
+
+    std::string findFirstSubHwmon( const std::string& hwmonContainerDir ) {
+        DIR* dir = ::opendir( hwmonContainerDir.c_str() );
+        if ( !dir ) return "";
+        std::string found;
+        while ( struct dirent* ent = ::readdir( dir ) ) {
+            if ( std::strncmp( ent->d_name, "hwmon", 5 ) == 0 ) {
+                found = hwmonContainerDir + "/" + ent->d_name;
+                break;
+            }
+        }
+        ::closedir( dir );
+        return found;
     }
 
     void discoverHwmonSensors() {
-        for ( int i = 0; i < 32; ++i ) {
+        for ( int i = 0; i < 64; ++i ) {
             std::string basePath = "/sys/class/hwmon/hwmon" + std::to_string( i );
             std::string name = readFileFirstLine( basePath + "/name" );
             if ( name.empty() ) continue;
             
             if ( cpuTempHwmonPath.empty() && 
                  ( name == "k10temp" || name == "coretemp" || name == "zenpower" || name == "cpu_thermal" ) ) {
-                if ( !readFileFirstLine( basePath + "/temp1_input" ).empty() ) {
+                if ( fileReadableNonEmpty( basePath + "/temp1_input" ) ) {
                     cpuTempHwmonPath = basePath + "/temp1_input";
                 }
             }
@@ -342,11 +429,229 @@ private:
             }
         }
         
-        std::string raplPath = "/sys/class/powercap/intel-rapl:0/energy_uj";
-        std::ifstream testRapl( raplPath );
-        if ( testRapl.is_open() ) {
-            cpuRaplPath = raplPath;
+        if ( fileReadableNonEmpty( "/sys/class/powercap/intel-rapl:0/energy_uj" ) ) {
+            cpuPackageRaplPath = "/sys/class/powercap/intel-rapl:0/energy_uj";
+            cpuRaplPath = cpuPackageRaplPath;
         }
+        for ( int sub = 0; sub < 8; ++sub ) {
+            std::string subDir = "/sys/class/powercap/intel-rapl:0:" + std::to_string( sub );
+            std::string domainName = readFileFirstLine( subDir + "/name" );
+            if ( domainName.empty() ) continue;
+            std::string energyPath = subDir + "/energy_uj";
+            if ( !fileReadableNonEmpty( energyPath ) ) continue;
+            if ( domainName == "core" && cpuCoreRaplPath.empty() ) {
+                cpuCoreRaplPath = energyPath;
+            } else if ( domainName == "uncore" && intelUncoreRaplPath.empty() ) {
+                intelUncoreRaplPath = energyPath;
+            }
+        }
+    }
+
+    double sampleCounterWatts( const std::string& energyUjPath,
+                               long long& prevEnergyUj,
+                               std::chrono::steady_clock::time_point& prevTime,
+                               bool& ok ) {
+        ok = false;
+        if ( energyUjPath.empty() ) return 0.0;
+        std::string val = readFileFirstLine( energyUjPath );
+        if ( val.empty() ) return 0.0;
+        try {
+            long long energyUj = std::stoll( val );
+            auto now = std::chrono::steady_clock::now();
+            if ( prevEnergyUj >= 0 ) {
+                double deltaSec = std::chrono::duration<double>( now - prevTime ).count();
+                if ( deltaSec > 0.1 ) {
+                    long long diffUj = energyUj - prevEnergyUj;
+                    if ( diffUj >= 0 ) {
+                        prevEnergyUj = energyUj;
+                        prevTime = now;
+                        ok = true;
+                        return ( diffUj / 1000000.0 ) / deltaSec;
+                    }
+                    // Counter wrapped around; re-seed baseline
+                    prevEnergyUj = energyUj;
+                    prevTime = now;
+                }
+            } else {
+                prevEnergyUj = energyUj;
+                prevTime = now;
+            }
+        } catch ( ... ) {}
+        return 0.0;
+    }
+
+    double sampleDrmFdinfoUtilizationPercent( VulkanDeviceSensors& sensor ) {
+        DIR* procDir = ::opendir( "/proc" );
+        if ( !procDir ) return -1.0;
+
+        auto now = std::chrono::steady_clock::now();
+        std::unordered_map<unsigned long long, unsigned long long> currentEngineNs;
+        std::unordered_map<unsigned long long, std::pair<unsigned long long, unsigned long long>> currentXeCycles;
+
+        while ( struct dirent* pEnt = ::readdir( procDir ) ) {
+            if ( pEnt->d_name[0] < '0' || pEnt->d_name[0] > '9' ) continue;
+            std::string pidStr( pEnt->d_name );
+            std::string fdDirPath = "/proc/" + pidStr + "/fd";
+            DIR* fdDir = ::opendir( fdDirPath.c_str() );
+            if ( !fdDir ) continue;
+
+            while ( struct dirent* fEnt = ::readdir( fdDir ) ) {
+                if ( fEnt->d_name[0] == '.' ) continue;
+                char linkBuf[256];
+                std::string fdLink = fdDirPath + "/" + fEnt->d_name;
+                ssize_t linkLen = ::readlink( fdLink.c_str(), linkBuf, sizeof( linkBuf ) - 1 );
+                if ( linkLen <= 0 ) continue;
+                linkBuf[linkLen] = '\0';
+                if ( std::strncmp( linkBuf, "/dev/dri/", 9 ) != 0 ) continue;
+
+                std::ifstream fdi( "/proc/" + pidStr + "/fdinfo/" + fEnt->d_name );
+                if ( !fdi.is_open() ) continue;
+
+                std::string line;
+                std::string pdev;
+                std::string driver;
+                unsigned long long clientId = 0;
+                bool hasClient = false;
+                bool hasEngineNs = false;
+                unsigned long long renderNs = 0;
+                unsigned long long computeNs = 0;
+                unsigned long long xeCycles = 0;
+                unsigned long long xeTotalCycles = 0;
+
+                while ( std::getline( fdi, line ) ) {
+                    if ( line.compare( 0, 9, "drm-pdev:" ) == 0 ) {
+                        pdev = trimString( line.substr( 9 ) );
+                    } else if ( line.compare( 0, 11, "drm-driver:" ) == 0 ) {
+                        driver = trimString( line.substr( 11 ) );
+                    } else if ( line.compare( 0, 14, "drm-client-id:" ) == 0 ) {
+                        clientId = std::strtoull( line.c_str() + 14, nullptr, 10 );
+                        hasClient = true;
+                    } else if ( line.compare( 0, 18, "drm-engine-render:" ) == 0 ) {
+                        renderNs = std::max( renderNs, std::strtoull( line.c_str() + 18, nullptr, 10 ) );
+                        hasEngineNs = true;
+                    } else if ( line.compare( 0, 19, "drm-engine-compute:" ) == 0 ||
+                                line.compare( 0, 15, "drm-engine-ccs:" ) == 0 ||
+                                line.compare( 0, 15, "drm-engine-gfx:" ) == 0 ) {
+                        std::size_t colon = line.find( ':' );
+                        if ( colon != std::string::npos ) {
+                            computeNs += std::strtoull( line.c_str() + colon + 1, nullptr, 10 );
+                            hasEngineNs = true;
+                        }
+                    } else if ( line.compare( 0, 15, "drm-cycles-rcs:" ) == 0 ||
+                                line.compare( 0, 15, "drm-cycles-ccs:" ) == 0 ) {
+                        std::size_t colon = line.find( ':' );
+                        if ( colon != std::string::npos ) {
+                            xeCycles = std::max( xeCycles, std::strtoull( line.c_str() + colon + 1, nullptr, 10 ) );
+                        }
+                    } else if ( line.compare( 0, 21, "drm-total-cycles-rcs:" ) == 0 ||
+                                line.compare( 0, 21, "drm-total-cycles-ccs:" ) == 0 ) {
+                        std::size_t colon = line.find( ':' );
+                        if ( colon != std::string::npos ) {
+                            xeTotalCycles = std::max( xeTotalCycles, std::strtoull( line.c_str() + colon + 1, nullptr, 10 ) );
+                        }
+                    }
+                }
+
+                if ( !hasClient ) continue;
+                bool deviceMatches = false;
+                if ( !sensor.spec.pciBdf.empty() && !pdev.empty() ) {
+                    deviceMatches = equalsIgnoreCase( pdev, sensor.spec.pciBdf );
+                } else if ( sensor.spec.isIntel ) {
+                    deviceMatches = ( driver == "i915" || driver == "xe" );
+                } else if ( sensor.spec.isAmd ) {
+                    deviceMatches = ( driver == "amdgpu" );
+                }
+                if ( !deviceMatches ) continue;
+
+                if ( hasEngineNs ) {
+                    unsigned long long busyNs = renderNs + computeNs;
+                    auto it = currentEngineNs.find( clientId );
+                    if ( it == currentEngineNs.end() || busyNs > it->second ) {
+                        currentEngineNs[clientId] = busyNs;
+                    }
+                } else if ( xeTotalCycles > 0 ) {
+                    currentXeCycles[clientId] = { xeCycles, xeTotalCycles };
+                }
+            }
+            ::closedir( fdDir );
+        }
+        ::closedir( procDir );
+
+        if ( currentEngineNs.empty() && currentXeCycles.empty() ) {
+            return -1.0;
+        }
+
+        if ( !sensor.fdinfoPrimed ) {
+            sensor.fdinfoPrimed = true;
+            sensor.prevFdinfoTime = now;
+            sensor.prevClientEngineNs = std::move( currentEngineNs );
+            sensor.prevClientXeCycles = std::move( currentXeCycles );
+            return -1.0;
+        }
+
+        double wallNs = std::chrono::duration<double, std::nano>( now - sensor.prevFdinfoTime ).count();
+        if ( wallNs <= 1e6 ) {
+            return -1.0;
+        }
+
+        double busyPct = -1.0;
+        if ( !currentEngineNs.empty() ) {
+            unsigned long long deltaNs = 0;
+            for ( const auto& kv : currentEngineNs ) {
+                auto prevIt = sensor.prevClientEngineNs.find( kv.first );
+                if ( prevIt != sensor.prevClientEngineNs.end() ) {
+                    if ( kv.second >= prevIt->second ) {
+                        deltaNs += ( kv.second - prevIt->second );
+                    }
+                } else if ( static_cast<double>( kv.second ) <= wallNs ) {
+                    // Newly opened DRM client during this sampling window
+                    deltaNs += kv.second;
+                }
+            }
+            busyPct = std::clamp( ( static_cast<double>( deltaNs ) / wallNs ) * 100.0, 0.0, 100.0 );
+        } else if ( !currentXeCycles.empty() ) {
+            unsigned long long deltaActive = 0;
+            unsigned long long maxTotalDelta = 0;
+            for ( const auto& kv : currentXeCycles ) {
+                auto prevIt = sensor.prevClientXeCycles.find( kv.first );
+                if ( prevIt != sensor.prevClientXeCycles.end() &&
+                     kv.second.first >= prevIt->second.first &&
+                     kv.second.second > prevIt->second.second ) {
+                    deltaActive += ( kv.second.first - prevIt->second.first );
+                    maxTotalDelta = std::max( maxTotalDelta, kv.second.second - prevIt->second.second );
+                }
+            }
+            if ( maxTotalDelta > 0 ) {
+                busyPct = std::clamp( ( static_cast<double>( deltaActive ) / static_cast<double>( maxTotalDelta ) ) * 100.0, 0.0, 100.0 );
+            }
+        }
+
+        sensor.prevFdinfoTime = now;
+        sensor.prevClientEngineNs = std::move( currentEngineNs );
+        sensor.prevClientXeCycles = std::move( currentXeCycles );
+        return busyPct;
+    }
+
+    double sampleIdleResidencyUtilizationPercent( VulkanDeviceSensors& sensor ) {
+        if ( sensor.idleResidencyPath.empty() ) return -1.0;
+        std::string val = readFileFirstLine( sensor.idleResidencyPath );
+        if ( val.empty() ) return -1.0;
+        try {
+            long long idleMs = std::stoll( val );
+            auto now = std::chrono::steady_clock::now();
+            if ( sensor.prevIdleResidencyMs >= 0 ) {
+                double wallMs = std::chrono::duration<double, std::milli>( now - sensor.prevIdleResidencyTime ).count();
+                if ( wallMs > 50.0 && idleMs >= sensor.prevIdleResidencyMs ) {
+                    double deltaIdleMs = static_cast<double>( idleMs - sensor.prevIdleResidencyMs );
+                    sensor.prevIdleResidencyMs = idleMs;
+                    sensor.prevIdleResidencyTime = now;
+                    return std::clamp( ( 1.0 - ( deltaIdleMs / wallMs ) ) * 100.0, 0.0, 100.0 );
+                }
+            }
+            sensor.prevIdleResidencyMs = idleMs;
+            sensor.prevIdleResidencyTime = now;
+        } catch ( ... ) {}
+        return -1.0;
     }
 
 public:
@@ -356,6 +661,120 @@ public:
     
     void setCostPerKwh( double cost ) {
         costPerKwh = cost;
+    }
+
+    void registerVulkanDevices( const std::vector<VulkanDeviceSpec>& specs ) {
+        vulkanSensors.clear();
+        size_t amdFallbackIdx = 0;
+        bool usesIntelUncoreRapl = false;
+
+        for ( const auto& spec : specs ) {
+            VulkanDeviceSensors sensor;
+            sensor.spec = spec;
+
+            // Match /sys/class/drm/cardN by PCI BDF (or vendor ID fallback)
+            for ( int cardIdx = 0; cardIdx < 16; ++cardIdx ) {
+                std::string cardName = "card" + std::to_string( cardIdx );
+                std::string cardPath = "/sys/class/drm/" + cardName;
+                std::ifstream uevent( cardPath + "/device/uevent" );
+                if ( !uevent.is_open() ) continue;
+
+                std::string line;
+                std::string slotBdf;
+                while ( std::getline( uevent, line ) ) {
+                    if ( line.compare( 0, 14, "PCI_SLOT_NAME=" ) == 0 ) {
+                        slotBdf = trimString( line.substr( 14 ) );
+                    }
+                }
+
+                bool matched = false;
+                if ( !spec.pciBdf.empty() && !slotBdf.empty() ) {
+                    matched = equalsIgnoreCase( spec.pciBdf, slotBdf );
+                } else {
+                    std::string vendorHex = readFileFirstLine( cardPath + "/device/vendor" );
+                    if ( spec.isIntel && equalsIgnoreCase( vendorHex, "0x8086" ) ) matched = true;
+                    else if ( spec.isAmd && equalsIgnoreCase( vendorHex, "0x1002" ) ) matched = true;
+                }
+
+                if ( matched ) {
+                    sensor.drmCardName = cardName;
+                    sensor.drmCardPath = cardPath;
+                    break;
+                }
+            }
+
+            if ( !sensor.drmCardPath.empty() ) {
+                sensor.hwmonPath = findFirstSubHwmon( sensor.drmCardPath + "/device/hwmon" );
+                if ( fileReadableNonEmpty( sensor.drmCardPath + "/device/gpu_busy_percent" ) ) {
+                    sensor.busyPercentPath = sensor.drmCardPath + "/device/gpu_busy_percent";
+                }
+                if ( spec.isIntel ) {
+                    sensor.actFreqPath = firstExistingFile( {
+                        sensor.drmCardPath + "/gt/gt0/rps_act_freq_mhz",
+                        sensor.drmCardPath + "/gt_act_freq_mhz",
+                        sensor.drmCardPath + "/device/tile0/gt0/freq0/act_freq"
+                    } );
+                    sensor.maxFreqPath = firstExistingFile( {
+                        sensor.drmCardPath + "/gt/gt0/rps_RP0_freq_mhz",
+                        sensor.drmCardPath + "/gt_RP0_freq_mhz",
+                        sensor.drmCardPath + "/device/tile0/gt0/freq0/max_freq"
+                    } );
+                    sensor.idleResidencyPath = firstExistingFile( {
+                        sensor.drmCardPath + "/gt/gt0/rc6_residency_ms",
+                        sensor.drmCardPath + "/power/rc6_residency_ms",
+                        sensor.drmCardPath + "/device/tile0/gt0/gtidle/idle_residency_ms"
+                    } );
+                }
+            }
+
+            if ( sensor.hwmonPath.empty() && spec.isAmd && amdFallbackIdx < amdHwmonPaths.size() ) {
+                sensor.hwmonPath = amdHwmonPaths[amdFallbackIdx++];
+                if ( sensor.busyPercentPath.empty() &&
+                     fileReadableNonEmpty( sensor.hwmonPath + "/device/gpu_busy_percent" ) ) {
+                    sensor.busyPercentPath = sensor.hwmonPath + "/device/gpu_busy_percent";
+                }
+            }
+
+            if ( spec.isIntel && spec.isIntegrated && !intelUncoreRaplPath.empty() ) {
+                sensor.raplEnergyPath = intelUncoreRaplPath;
+                usesIntelUncoreRapl = true;
+            }
+
+            vulkanSensors.push_back( std::move( sensor ) );
+        }
+
+        // Avoid double-counting package RAPL power when both CPU core and Intel iGPU uncore RAPL are active
+        if ( usesIntelUncoreRapl && !cpuCoreRaplPath.empty() ) {
+            cpuRaplPath = cpuCoreRaplPath;
+        } else {
+            cpuRaplPath = cpuPackageRaplPath;
+        }
+    }
+
+    std::string getVulkanDrmCardName( size_t index ) const {
+        if ( index >= vulkanSensors.size() ) return "";
+        return vulkanSensors[index].drmCardName;
+    }
+
+    bool usesSubstepBusyPolling( size_t index ) const {
+        return index < vulkanSensors.size() && !vulkanSensors[index].busyPercentPath.empty();
+    }
+
+    void primeVulkanUtilization() {
+        for ( auto& sensor : vulkanSensors ) {
+            if ( sensor.busyPercentPath.empty() ) {
+                ( void )sampleDrmFdinfoUtilizationPercent( sensor );
+                ( void )sampleIdleResidencyUtilizationPercent( sensor );
+            }
+            if ( !sensor.raplEnergyPath.empty() ) {
+                bool ok = false;
+                ( void )sampleCounterWatts( sensor.raplEnergyPath, sensor.prevRaplUj, sensor.prevRaplSampleTime, ok );
+            }
+            if ( !sensor.hwmonPath.empty() && fileReadableNonEmpty( sensor.hwmonPath + "/energy1_input" ) ) {
+                bool ok = false;
+                ( void )sampleCounterWatts( sensor.hwmonPath + "/energy1_input", sensor.prevHwmonEnergyUj, sensor.prevHwmonEnergyTime, ok );
+            }
+        }
     }
     
     double sampleCpuTemperature() {
@@ -405,39 +824,103 @@ public:
         return baseIdleWatts + ( maxWatts - baseIdleWatts ) * loadRatio;
     }
     
-    void sampleAmdGpu( size_t index, double& powerWatts, double& tempC ) {
+    void sampleVulkanGpu( size_t index, double busyFraction, double& powerWatts, bool& powerEstimated, double& tempC ) {
         powerWatts = 0.0;
+        powerEstimated = false;
         tempC = 0.0;
-        if ( index >= amdHwmonPaths.size() ) return;
-        const std::string& basePath = amdHwmonPaths[index];
-        
-        std::string pStr = readFileFirstLine( basePath + "/power1_input" );
-        if ( pStr.empty() ) {
-            pStr = readFileFirstLine( basePath + "/power1_average" );
+
+        if ( index >= vulkanSensors.size() ) {
+            powerEstimated = true;
+            powerWatts = 10.0 + std::clamp( busyFraction, 0.0, 1.0 ) * 25.0;
+            return;
         }
-        if ( !pStr.empty() ) {
-            try {
-                powerWatts = std::stod( pStr ) / 1000000.0;
-            } catch ( ... ) {}
+
+        auto& sensor = vulkanSensors[index];
+        if ( !sensor.hwmonPath.empty() ) {
+            std::string pStr = readFileFirstLine( sensor.hwmonPath + "/power1_input" );
+            if ( pStr.empty() ) {
+                pStr = readFileFirstLine( sensor.hwmonPath + "/power1_average" );
+            }
+            if ( !pStr.empty() ) {
+                try {
+                    powerWatts = std::stod( pStr ) / 1000000.0;
+                } catch ( ... ) {}
+            } else {
+                bool energyOk = false;
+                double eWatts = sampleCounterWatts( sensor.hwmonPath + "/energy1_input",
+                                                    sensor.prevHwmonEnergyUj,
+                                                    sensor.prevHwmonEnergyTime,
+                                                    energyOk );
+                if ( energyOk ) {
+                    powerWatts = eWatts;
+                }
+            }
+
+            std::string tStr = readFileFirstLine( sensor.hwmonPath + "/temp1_input" );
+            if ( tStr.empty() ) {
+                tStr = readFileFirstLine( sensor.hwmonPath + "/temp2_input" );
+            }
+            if ( !tStr.empty() ) {
+                try {
+                    tempC = std::stod( tStr ) / 1000.0;
+                } catch ( ... ) {}
+            }
         }
-        
-        std::string tStr = readFileFirstLine( basePath + "/temp1_input" );
-        if ( !tStr.empty() ) {
-            try {
-                tempC = std::stod( tStr ) / 1000.0;
-            } catch ( ... ) {}
+
+        if ( powerWatts <= 0.001 && !sensor.raplEnergyPath.empty() ) {
+            bool raplOk = false;
+            double raplWatts = sampleCounterWatts( sensor.raplEnergyPath,
+                                                   sensor.prevRaplUj,
+                                                   sensor.prevRaplSampleTime,
+                                                   raplOk );
+            if ( raplOk && raplWatts > 0.001 ) {
+                powerWatts = raplWatts;
+            }
+        }
+
+        if ( tempC <= 0.0 && sensor.spec.isIntegrated ) {
+            // Integrated GPUs share the CPU package silicon die temperature
+            tempC = sampleCpuTemperature();
+        }
+
+        if ( powerWatts <= 0.001 ) {
+            powerEstimated = true;
+            double clampedBusy = std::clamp( busyFraction, 0.0, 1.0 );
+            if ( sensor.spec.isIntel && sensor.spec.isIntegrated ) {
+                double freqRatio = 0.35 + 0.65 * clampedBusy;
+                if ( !sensor.actFreqPath.empty() && !sensor.maxFreqPath.empty() ) {
+                    try {
+                        double actMhz = std::stod( readFileFirstLine( sensor.actFreqPath ) );
+                        double maxMhz = std::stod( readFileFirstLine( sensor.maxFreqPath ) );
+                        if ( maxMhz > 0.0 && actMhz > 0.0 ) {
+                            freqRatio = std::clamp( actMhz / maxMhz, 0.15, 1.0 );
+                        }
+                    } catch ( ... ) {}
+                }
+                // Typical laptop Intel GT iGPU envelope (~1.0 W idle plane to ~15.0 W full GT turbo)
+                powerWatts = 1.0 + clampedBusy * ( 0.35 + 0.65 * freqRatio * freqRatio ) * 14.0;
+            } else {
+                powerWatts = 10.0 + clampedBusy * 25.0;
+            }
         }
     }
 
     double sampleAmdGpuUtilizationPercent( size_t index ) {
-        if ( index >= amdHwmonPaths.size() ) return -1.0;
-        std::string bStr = readFileFirstLine( amdHwmonPaths[index] + "/device/gpu_busy_percent" );
-        if ( bStr.empty() ) return -1.0;
-        try {
-            return std::clamp( std::stod( bStr ), 0.0, 100.0 );
-        } catch ( ... ) {
-            return -1.0;
+        if ( index >= vulkanSensors.size() ) return -1.0;
+        auto& sensor = vulkanSensors[index];
+        if ( !sensor.busyPercentPath.empty() ) {
+            std::string bStr = readFileFirstLine( sensor.busyPercentPath );
+            if ( !bStr.empty() ) {
+                try {
+                    return std::clamp( std::stod( bStr ), 0.0, 100.0 );
+                } catch ( ... ) {}
+            }
         }
+
+        double fdPct = sampleDrmFdinfoUtilizationPercent( sensor );
+        if ( fdPct >= 0.0 ) return fdPct;
+
+        return sampleIdleResidencyUtilizationPercent( sensor );
     }
     
     EnergyMetrics calculateMetrics( double currentCpu, double targetCpu, int cpuCount,
@@ -481,23 +964,26 @@ public:
             }
             double refTarget = ( targetGpu > 0.0 ) ? targetGpu : 1.0;
             m.gpuEfficiencyScore = std::min( 100.0, std::max( 0.0, ( gpuLoad / refTarget ) * 100.0 ) );
+#else
+            ( void )gpuLoad;
+            ( void )targetGpu;
 #endif
+        } else {
+            ( void )gpuLoad;
+            ( void )targetGpu;
         }
         
-        // AMD Vulkan GPUs
+        // Vulkan Compute GPUs (AMD / Intel)
         double totalAmdDuty = 0.0;
         double totalAmdPower = 0.0;
         for ( size_t i = 0; i < amdWorkersInfo.size(); ++i ) {
             double pWatts = 0.0;
+            bool pEstimated = false;
             double tDeg = 0.0;
-            sampleAmdGpu( i, pWatts, tDeg );
-            
-            if ( pWatts <= 0.001 ) {
-                double duty = amdWorkersInfo[i].second;
-                pWatts = 10.0 + duty * 25.0;
-            }
+            sampleVulkanGpu( i, amdWorkersInfo[i].second, pWatts, pEstimated, tDeg );
             
             m.amdGpuPowers.push_back( pWatts );
+            m.amdGpuPowersEstimated.push_back( pEstimated );
             m.amdGpuTemps.push_back( tDeg );
             m.totalPowerWatts += pWatts;
             
@@ -573,8 +1059,38 @@ private:
     std::vector<std::thread> amdGpuThreads;
     std::vector<AmdVulkanDevice> amdGpuDevices;
     std::vector<std::unique_ptr<AmdGpuWorker>> amdGpuWorkers;
+    double vulkanGoalOverridePercent = -1.0;
     double amdGoalOverridePercent = -1.0;
+    double intelGoalOverridePercent = -1.0;
     bool amdGpuEnabled = false;
+    bool intelGpuEnabled = false;
+
+    double targetPercentForDevice( const AmdVulkanDevice& device ) const {
+        if ( device.vendor == VulkanGpuVendor::AMD && amdGoalOverridePercent >= 0.0 ) {
+            return amdGoalOverridePercent;
+        }
+        if ( device.vendor == VulkanGpuVendor::Intel && intelGoalOverridePercent >= 0.0 ) {
+            return intelGoalOverridePercent;
+        }
+        if ( vulkanGoalOverridePercent >= 0.0 ) {
+            return vulkanGoalOverridePercent;
+        }
+        return 90.0;
+    }
+
+    std::string vulkanMetricPrefix() const {
+        bool hasAmd = false;
+        bool hasIntel = false;
+        bool hasOther = false;
+        for ( const auto& device : amdGpuDevices ) {
+            if ( device.vendor == VulkanGpuVendor::AMD ) hasAmd = true;
+            else if ( device.vendor == VulkanGpuVendor::Intel ) hasIntel = true;
+            else hasOther = true;
+        }
+        if ( hasIntel && !hasAmd && !hasOther ) return "Intel GPU";
+        if ( hasAmd && !hasIntel && !hasOther ) return "AMD GPU";
+        return "Vulkan GPU";
+    }
 #endif
     
     int cpuCount;
@@ -613,6 +1129,7 @@ private:
     void monitor() {
         std::this_thread::sleep_for( std::chrono::seconds( 1 ) );
         cpuMonitor.getCpuLoad();  // Prime the monitor
+        energyMonitor.primeVulkanUtilization();
         
         while ( running ) {
 #ifdef ENABLE_VULKAN
@@ -623,7 +1140,7 @@ private:
                 std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
 #ifdef ENABLE_VULKAN
                 for ( size_t i = 0; i < amdGpuWorkers.size(); ++i ) {
-                    if ( !amdGpuWorkers[i]->active.load() ) continue;
+                    if ( !amdGpuWorkers[i]->active.load() || !energyMonitor.usesSubstepBusyPolling( i ) ) continue;
                     double pct = energyMonitor.sampleAmdGpuUtilizationPercent( i );
                     if ( pct >= 0.0 ) {
                         amdBusySums[i] += pct;
@@ -756,7 +1273,8 @@ private:
         for ( size_t i = 0; i < amdGpuWorkers.size(); ++i ) {
             const auto& worker = amdGpuWorkers[i];
             double loadPct = worker->loadPercent.load();
-            oss << "  AMD Vulkan GPU: " << worker->device.name;
+            const std::string vendorPrefix = worker->device.vendorName.empty() ? "Vulkan" : worker->device.vendorName;
+            oss << "  " << vendorPrefix << " Vulkan GPU: " << worker->device.name;
             if ( loadPct >= 0.0 ) {
                 oss << " | Load: " << std::setprecision(1) << loadPct << "% / Goal: " << worker->goalPercent.load() << "%";
             } else {
@@ -768,6 +1286,9 @@ private:
             };
             if ( i < metrics.amdGpuPowers.size() && metrics.amdGpuPowers[i] > 0.0 ) {
                 oss << " | Power: " << std::setprecision(1) << metrics.amdGpuPowers[i] << " W";
+                if ( i < metrics.amdGpuPowersEstimated.size() && metrics.amdGpuPowersEstimated[i] ) {
+                    oss << " (est.)";
+                }
             };
             oss << "\n";
         };
@@ -784,7 +1305,8 @@ private:
 #ifdef ENABLE_VULKAN
         for ( size_t i = 0; i < amdGpuWorkers.size(); ++i ) {
             if ( i < metrics.amdGpuTemps.size() && metrics.amdGpuTemps[i] >= maxTempCap ) {
-                thermalWarnings.push_back( "AMD GPU (" + amdGpuWorkers[i]->device.name + ") temperature " + formatTemp( metrics.amdGpuTemps[i] ) + " exceeded cap (" + formatTemp( maxTempCap ) + ")" );
+                const std::string vendorPrefix = amdGpuWorkers[i]->device.vendorName.empty() ? "Vulkan" : amdGpuWorkers[i]->device.vendorName;
+                thermalWarnings.push_back( vendorPrefix + " GPU (" + amdGpuWorkers[i]->device.name + ") temperature " + formatTemp( metrics.amdGpuTemps[i] ) + " exceeded cap (" + formatTemp( maxTempCap ) + ")" );
             };
         };
 #endif
@@ -810,7 +1332,7 @@ private:
 
 #ifdef ENABLE_VULKAN
         if ( !amdGpuWorkers.empty() && metrics.amdHeatPerWatt > 0.0 ) {
-            oss << "    AMD GPU Heat/Watt: " << std::setprecision(3) << metrics.amdHeatPerWatt << " duty/W"
+            oss << "    " << vulkanMetricPrefix() << " Heat/Watt: " << std::setprecision(3) << metrics.amdHeatPerWatt << " duty/W"
                 << " | Efficiency Score: " << std::setprecision(1) << metrics.amdEfficiencyScore << "/100\n";
         };
 #endif
@@ -933,13 +1455,14 @@ private:
     void amdGpuWorker( AmdGpuWorker* worker ) {
         AmdVulkanContext* context = initAmdVulkan( worker->device.physicalDeviceIndex );
         if ( !context ) {
-            std::cerr << "Failed to initialize AMD Vulkan GPU: " << worker->device.name << std::endl;
+            std::cerr << "Failed to initialize " << worker->device.vendorName << " Vulkan GPU: " << worker->device.name << std::endl;
             return;
         };
 
         const int blockSize = 256;
-        const int gridSize = 32;
-        const int iterations = 4500;
+        const bool isIntel = ( worker->device.vendor == VulkanGpuVendor::Intel );
+        const int gridSize = isIntel ? 64 : 32;
+        const int iterations = isIntel ? 13500 : 4500;
         double idleDebtUs = 0.0;
         worker->active = true;
 
@@ -949,7 +1472,7 @@ private:
             if ( duty > 0.01 ) {
                 auto t0 = std::chrono::steady_clock::now();
                 if ( !launchAmdVulkanKernel( context, gridSize, blockSize, iterations ) ) {
-                    std::cerr << "AMD Vulkan GPU worker stopped after a failed dispatch: " << worker->device.name << std::endl;
+                    std::cerr << worker->device.vendorName << " Vulkan GPU worker stopped after a failed dispatch: " << worker->device.name << std::endl;
                     break;
                 };
                 double workUs = std::chrono::duration<double, std::micro>( std::chrono::steady_clock::now() - t0 ).count();
@@ -978,8 +1501,25 @@ private:
     };
 #endif
 
+    static double resolvePercentGoalInput( const GoalInput& input ) {
+        if ( input.value < 0.0 ) return -1.0;
+        if ( input.isPercent ) return input.value;
+        if ( input.value > 0.0 && input.value <= 1.0 ) return input.value * 100.0;
+        return std::clamp( input.value, 0.0, 100.0 );
+    }
+
 public:
-    BusyWork( GoalInput cpuGoalInput, GoalInput gpuGoalInput, int gpuThreads = 1, bool enableAmdGpu = true, double maxTemp = 90.0, double costKwh = 0.0, bool forceScroll = false, GoalInput amdGoalInput = {} )
+    BusyWork( GoalInput cpuGoalInput,
+              GoalInput gpuGoalInput,
+              int gpuThreads = 1,
+              bool enableAmdGpu = true,
+              double maxTemp = 90.0,
+              double costKwh = 0.0,
+              bool forceScroll = false,
+              GoalInput amdGoalInput = {},
+              bool enableIntelGpu = true,
+              GoalInput intelGoalInput = {},
+              GoalInput vkGoalInput = {} )
         : cpuMonitor( std::thread::hardware_concurrency() ),
           maxTempCap( maxTemp > 0.0 ? maxTemp : 90.0 ),
           costPerKwh( costKwh ),
@@ -1011,11 +1551,28 @@ public:
 
 #ifdef ENABLE_VULKAN
         amdGpuEnabled = enableAmdGpu;
-        if ( amdGpuEnabled ) {
-            amdGpuDevices = enumerateAmdVulkanDevices();
+        intelGpuEnabled = enableIntelGpu;
+        if ( amdGpuEnabled || intelGpuEnabled ) {
+            // Enumerate AMD and Intel Vulkan compute GPUs (plus NVIDIA fallback only if CUDA is unavailable)
+            const bool includeNvidiaFallback = !gpuAvailable && ( amdGpuEnabled && intelGpuEnabled );
+            amdGpuDevices = enumerateVulkanComputeDevices( amdGpuEnabled, intelGpuEnabled, includeNvidiaFallback );
+
+            std::vector<EnergyMonitor::VulkanDeviceSpec> sensorSpecs;
+            sensorSpecs.reserve( amdGpuDevices.size() );
+            for ( const auto& dev : amdGpuDevices ) {
+                sensorSpecs.push_back( {
+                    dev.vendorName,
+                    dev.pciBdf,
+                    dev.isIntegrated,
+                    dev.vendor == VulkanGpuVendor::Intel,
+                    dev.vendor == VulkanGpuVendor::AMD
+                } );
+            }
+            energyMonitor.registerVulkanDevices( sensorSpecs );
         };
 #else
         ( void )enableAmdGpu;
+        ( void )enableIntelGpu;
 #endif
         
         // GPU goal is either SMs worth of load or a percentage of detected SM capacity.
@@ -1028,9 +1585,11 @@ public:
                 double ratio = std::clamp( resolvedGpuGoal / static_cast<double>( gpuCoreCount ), 0.0, 1.0 );
                 gpuDutyCycle = ratio;
 #ifdef ENABLE_VULKAN
-                if ( amdGoalInput.value < 0.0 ) {
-                    amdGoalOverridePercent = ratio * 100.0;
-                };
+                vulkanGoalOverridePercent = ratio * 100.0;
+#endif
+            } else {
+#ifdef ENABLE_VULKAN
+                vulkanGoalOverridePercent = resolvePercentGoalInput( gpuGoalInput );
 #endif
             };
         } else if ( gpuAvailable && gpuCoreCount > 0 ) {
@@ -1041,13 +1600,19 @@ public:
             gpuDutyCycle = 0.90;
         };
 #ifdef ENABLE_VULKAN
+        if ( vkGoalInput.value >= 0.0 ) {
+            vulkanGoalOverridePercent = resolvePercentGoalInput( vkGoalInput );
+        };
         if ( amdGoalInput.value >= 0.0 ) {
-            amdGoalOverridePercent = amdGoalInput.isPercent
-                ? amdGoalInput.value
-                : ( amdGoalInput.value <= 1.0 && amdGoalInput.value > 0.0 ) ? ( amdGoalInput.value * 100.0 ) : std::clamp( amdGoalInput.value, 0.0, 100.0 );
+            amdGoalOverridePercent = resolvePercentGoalInput( amdGoalInput );
+        };
+        if ( intelGoalInput.value >= 0.0 ) {
+            intelGoalOverridePercent = resolvePercentGoalInput( intelGoalInput );
         };
 #else
         ( void )amdGoalInput;
+        ( void )intelGoalInput;
+        ( void )vkGoalInput;
 #endif
     };
     
@@ -1063,14 +1628,22 @@ public:
         };
 
 #ifdef ENABLE_VULKAN
-        if ( amdGpuEnabled ) {
-            std::cout << "AMD Vulkan GPUs: " << amdGpuDevices.size() << std::endl;
-            for ( const auto& device : amdGpuDevices ) {
-                std::cout << "  - " << device.name << " (physical device " << device.physicalDeviceIndex
-                          << ", " << ( device.dedicatedComputeQueue ? "async compute queue" : "shared compute queue" ) << ")" << std::endl;
+        if ( amdGpuEnabled || intelGpuEnabled ) {
+            std::cout << "Vulkan Compute GPUs: " << amdGpuDevices.size() << std::endl;
+            for ( size_t i = 0; i < amdGpuDevices.size(); ++i ) {
+                const auto& device = amdGpuDevices[i];
+                const std::string cardName = energyMonitor.getVulkanDrmCardName( i );
+                std::cout << "  - [" << device.vendorName << "] " << device.name
+                          << " (physical device " << device.physicalDeviceIndex;
+                if ( !cardName.empty() ) {
+                    std::cout << ", DRM " << cardName;
+                } else if ( !device.pciBdf.empty() ) {
+                    std::cout << ", PCI " << device.pciBdf;
+                }
+                std::cout << ", " << ( device.dedicatedComputeQueue ? "async compute queue" : "shared compute queue" ) << ")" << std::endl;
             };
         } else {
-            std::cout << "AMD Vulkan GPUs: Disabled" << std::endl;
+            std::cout << "Vulkan Compute GPUs: Disabled" << std::endl;
         };
 #endif
         std::cout << "Energy & Thermal Monitoring: Active (real-time power, temperature, and heat-per-watt efficiency tracking)" << std::endl;
@@ -1087,10 +1660,22 @@ public:
             std::cout << "GPU Goal: " << gpuGoal.load() << " SMs (" << std::fixed << std::setprecision(1) << ( gpuGoal.load() / gpuCoreCount ) * 100.0 << "%)" << std::endl;
         };
 #ifdef ENABLE_VULKAN
-        if ( amdGpuEnabled && !amdGpuDevices.empty() ) {
-            double displayGoal = ( amdGoalOverridePercent >= 0.0 ) ? amdGoalOverridePercent : 90.0;
-            std::cout << "AMD GPU Goal: " << std::fixed << std::setprecision(1) << displayGoal << "%" << std::endl;
-        };
+        bool shownAmdGoal = false;
+        bool shownIntelGoal = false;
+        bool shownOtherGoal = false;
+        for ( const auto& device : amdGpuDevices ) {
+            double displayGoal = targetPercentForDevice( device );
+            if ( device.vendor == VulkanGpuVendor::AMD && !shownAmdGoal ) {
+                std::cout << "AMD GPU Goal: " << std::fixed << std::setprecision(1) << displayGoal << "%" << std::endl;
+                shownAmdGoal = true;
+            } else if ( device.vendor == VulkanGpuVendor::Intel && !shownIntelGoal ) {
+                std::cout << "Intel GPU Goal: " << std::fixed << std::setprecision(1) << displayGoal << "%" << std::endl;
+                shownIntelGoal = true;
+            } else if ( device.vendor != VulkanGpuVendor::AMD && device.vendor != VulkanGpuVendor::Intel && !shownOtherGoal ) {
+                std::cout << device.vendorName << " Vulkan GPU Goal: " << std::fixed << std::setprecision(1) << displayGoal << "%" << std::endl;
+                shownOtherGoal = true;
+            }
+        }
 #endif
         std::cout << "GPU Worker Threads: " << gpuThreadCount << std::endl;
         std::cout << "Electricity Cost: $" << std::fixed << std::setprecision(5) << costPerKwh << " / kWh" << std::endl;
@@ -1132,15 +1717,16 @@ public:
         };
 
 #ifdef ENABLE_VULKAN
-        if ( amdGpuEnabled ) {
+        if ( amdGpuEnabled || intelGpuEnabled ) {
             for ( const auto& device : amdGpuDevices ) {
-                double targetPct = ( amdGoalOverridePercent >= 0.0 ) ? amdGoalOverridePercent : 90.0;
-                double initialAmdDuty = std::clamp( targetPct / 100.0, 0.02, 1.0 );
-                amdGpuWorkers.push_back( std::make_unique<AmdGpuWorker>( device, targetPct, initialAmdDuty ) );
+                double targetPct = targetPercentForDevice( device );
+                double initialDuty = std::clamp( targetPct / 100.0, 0.02, 1.0 );
+                amdGpuWorkers.push_back( std::make_unique<AmdGpuWorker>( device, targetPct, initialDuty ) );
                 amdGpuThreads.emplace_back( &BusyWork::amdGpuWorker, this, amdGpuWorkers.back().get() );
             };
             if ( !amdGpuThreads.empty() ) {
-                std::cout << "Started " << amdGpuThreads.size() << " AMD Vulkan GPU worker threads" << std::endl;
+                std::cout << "Started " << amdGpuThreads.size() << " " << vulkanMetricPrefix() << " Vulkan worker thread"
+                          << ( amdGpuThreads.size() == 1 ? "" : "s" ) << std::endl;
             };
         };
 #endif
@@ -1205,9 +1791,13 @@ void printUsage( const char* programName ) {
     std::cout << "\nOptions:" << std::endl;
     std::cout << "  --cpugoal N|N%       CPU goal as threads or % of CPU threads; values >100% overcommit workers (default: 95%)" << std::endl;
     std::cout << "  --gpugoal N|N%       NVIDIA goal as SMs or % of SM capacity (default: 90%)" << std::endl;
+    std::cout << "  --intelgoal N|N%     Intel Vulkan goal as %, fraction (0-1), or N% (default: 90%)" << std::endl;
     std::cout << "  --amdgoal N|N%       AMD Vulkan goal as %, fraction (0-1), or N% (default: 90%)" << std::endl;
+    std::cout << "  --vkgoal N|N%        Goal for all Vulkan compute GPUs (Intel & AMD) (default: 90%)" << std::endl;
     std::cout << "  --gputhreads N       Number of GPU worker threads (default: 1)" << std::endl;
+    std::cout << "  --no-intel-gpu       Disable automatic Intel Vulkan compute workers" << std::endl;
     std::cout << "  --no-amd-gpu         Disable automatic AMD Vulkan compute workers" << std::endl;
+    std::cout << "  --no-vulkan-gpu      Disable all automatic Vulkan compute workers" << std::endl;
     std::cout << "  -m, --max-temp N     Max temperature cap in °C before warnings (default: 90.0)" << std::endl;
     std::cout << "  -k, --kwh N          Cost of electricity per kWh in dollars (default: 0.11977; saved to ~/.config/busywork.json)" << std::endl;
     std::cout << "  -s, --scroll         Scroll status updates instead of redrawing in place" << std::endl;
@@ -1217,11 +1807,14 @@ void printUsage( const char* programName ) {
 };
 
 int main( int argc, char* argv[] ) {
-    GoalInput cpuGoal;  // -1 means use default
-    GoalInput gpuGoal;  // -1 means use default
-    GoalInput amdGoal;  // -1 means use default
+    GoalInput cpuGoal;    // -1 means use default
+    GoalInput gpuGoal;    // -1 means use default
+    GoalInput amdGoal;    // -1 means use default
+    GoalInput intelGoal;  // -1 means use default
+    GoalInput vkGoal;     // -1 means use default
     int gpuThreads = 1;
     bool enableAmdGpu = true;
+    bool enableIntelGpu = true;
     double maxTemp = 90.0;
     double costPerKwh = DEFAULT_COST_PER_KWH;
     bool costFromCli = false;
@@ -1232,8 +1825,12 @@ int main( int argc, char* argv[] ) {
         { "cpugoal", required_argument, 0, 'c' },
         { "gpugoal", required_argument, 0, 'g' },
         { "amdgoal", required_argument, 0, 'A' },
+        { "intelgoal", required_argument, 0, 'I' },
+        { "vkgoal", required_argument, 0, 'V' },
         { "gputhreads", required_argument, 0, 't' },
         { "no-amd-gpu", no_argument, 0, 'a' },
+        { "no-intel-gpu", no_argument, 0, 'i' },
+        { "no-vulkan-gpu", no_argument, 0, 'X' },
         { "max-temp", required_argument, 0, 'm' },
         { "tempcap", required_argument, 0, 'm' },
         { "kwh", required_argument, 0, 'k' },
@@ -1246,7 +1843,7 @@ int main( int argc, char* argv[] ) {
     int opt;
     int optionIndex = 0;
     
-    while ( ( opt = getopt_long( argc, argv, "hc:g:A:t:m:ak:s", longOptions, &optionIndex ) ) != -1 ) {
+    while ( ( opt = getopt_long( argc, argv, "hc:g:A:I:V:t:m:aiXk:s", longOptions, &optionIndex ) ) != -1 ) {
         try {
             switch ( opt ) {
                 case 'c':
@@ -1258,11 +1855,24 @@ int main( int argc, char* argv[] ) {
                 case 'A':
                     amdGoal = parseGoalInput( "--amdgoal", optarg );
                     break;
+                case 'I':
+                    intelGoal = parseGoalInput( "--intelgoal", optarg );
+                    break;
+                case 'V':
+                    vkGoal = parseGoalInput( "--vkgoal", optarg );
+                    break;
                 case 't':
                     gpuThreads = std::stoi( optarg );
                     break;
                 case 'a':
                     enableAmdGpu = false;
+                    break;
+                case 'i':
+                    enableIntelGpu = false;
+                    break;
+                case 'X':
+                    enableAmdGpu = false;
+                    enableIntelGpu = false;
                     break;
                 case 'm':
                     maxTemp = std::stod( optarg );
@@ -1297,7 +1907,7 @@ int main( int argc, char* argv[] ) {
         };
     };
 
-    BusyWork busy( cpuGoal, gpuGoal, gpuThreads, enableAmdGpu, maxTemp, costPerKwh, forceScroll, amdGoal );
+    BusyWork busy( cpuGoal, gpuGoal, gpuThreads, enableAmdGpu, maxTemp, costPerKwh, forceScroll, amdGoal, enableIntelGpu, intelGoal, vkGoal );
     busy.start();
     busy.waitForSignal();
     
